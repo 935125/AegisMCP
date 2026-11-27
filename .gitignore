@@ -1,0 +1,12 @@
+.git/
+bin/
+*.exe
+*.db
+*.db-shm
+*.db-wal
+*.log
+D:\GoToolchain\
+web/node_modules/
+web/dist/
+.aegismcp/
+*.tmp

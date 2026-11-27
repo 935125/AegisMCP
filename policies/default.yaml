@@ -1,0 +1,75 @@
+version: 1
+default: deny
+
+capabilities:
+  - id: mockapi-reader
+    principal: developer
+    provider: mockapi
+    actions:
+      - document.read
+      - document.transform
+    resources:
+      - "*"
+    requests_per_minute: 60
+
+  - id: mockapi-publisher
+    principal: developer
+    provider: mockapi
+    actions:
+      - issue.create
+      - document.publish
+    resources:
+      - demo/*
+    requires_approval: true
+    requests_per_minute: 10
+
+  - id: aegis-status
+    principal: "*"
+    provider: aegis
+    actions:
+      - status.read
+      - capabilities.list
+      - audit.query
+      - explain.block
+    resources:
+      - "*"
+
+  - id: github-reader
+    principal: developer
+    provider: github
+    actions:
+      - repository.read
+      - issue.list
+    resources:
+      - demo/aegismcp
+    requests_per_minute: 60
+
+  - id: github-writer
+    principal: developer
+    provider: github
+    actions:
+      - issue.create
+    resources:
+      - demo/aegismcp
+    requires_approval: true
+
+flow_rules:
+  - source_classification: public
+    destination_classification: public
+    allowed: true
+
+  - source_classification: internal
+    destination_classification: public
+    allowed: false
+
+  - source_classification: confidential
+    destination_classification: public
+    allowed: false
+
+  - source_classification: restricted
+    destination_classification: public
+    allowed: false
+
+  - source_classification: confidential
+    destination_classification: internal
+    allowed: false

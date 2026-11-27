@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "aegismcp": {
+      "command": "D:\\AegisMCP\\bin\\aegis.exe",
+      "args": [
+        "serve",
+        "--transport",
+        "stdio",
+        "--mode",
+        "broker"
+      ]
+    }
+  }
+}
