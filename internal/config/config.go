@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,15 +23,16 @@ const (
 
 // Config is the root configuration structure loaded from aegis.yaml.
 type Config struct {
-	Version        int           `yaml:"version"`
-	Mode           ExecutionMode `yaml:"mode"`
-	ManagementAddr string        `yaml:"management_addr"`
-	ManagementPort int           `yaml:"management_port"`
-	PolicyFile     string        `yaml:"policy_file"`
-	DatabasePath   string        `yaml:"database_path"`
-	LogLevel       string        `yaml:"log_level"`
-	MaxPayloadBytes int64        `yaml:"max_payload_bytes"`
-	Demo           DemoConfig    `yaml:"demo"`
+	Version         int           `yaml:"version"`
+	Mode            ExecutionMode `yaml:"mode"`
+	ManagementAddr  string        `yaml:"management_addr"`
+	ManagementPort  int           `yaml:"management_port"`
+	PolicyFile      string        `yaml:"policy_file"`
+	DatabasePath    string        `yaml:"database_path"`
+	LogLevel        string        `yaml:"log_level"`
+	MaxPayloadBytes int64         `yaml:"max_payload_bytes"`
+	DataDir         string        `yaml:"data_dir"`
+	Demo            DemoConfig    `yaml:"demo"`
 }
 
 // DemoConfig controls synthetic demo/testing data.
@@ -51,8 +54,9 @@ func Defaults() *Config {
 		DatabasePath:    filepath.Join(dataDir, "aegis.db"),
 		LogLevel:        "info",
 		MaxPayloadBytes: 1 * 1024 * 1024, // 1 MiB
+		DataDir:         dataDir,
 		Demo: DemoConfig{
-			Enabled: true,
+			Enabled: false,
 			Label:   "[SYNTHETIC DEMO DATA]",
 		},
 	}
@@ -63,13 +67,10 @@ func Defaults() *Config {
 func Load(path string) (*Config, error) {
 	cfg := Defaults()
 	if path == "" {
-		return cfg, nil
+		return cfg, cfg.Validate()
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg, nil
-		}
 		return nil, fmt.Errorf("config: read %q: %w", path, err)
 	}
 	// Strict parsing — unknown keys are rejected.
@@ -78,5 +79,35 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %q: %w", path, err)
 	}
-	return cfg, nil
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("config: exactly one YAML document is required")
+	}
+	return cfg, cfg.Validate()
+}
+
+// Validate rejects settings that would misrepresent the active trust boundary.
+func (c *Config) Validate() error {
+	if c == nil || c.Version != 1 {
+		return fmt.Errorf("config: unsupported version")
+	}
+	switch c.Mode {
+	case ModeObserve, ModeBroker, ModeEnforce:
+	default:
+		return fmt.Errorf("config: invalid execution mode")
+	}
+	ip := net.ParseIP(c.ManagementAddr)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("config: management_addr must be a loopback IP address")
+	}
+	if c.ManagementPort < 1 || c.ManagementPort > 65535 {
+		return fmt.Errorf("config: invalid management port")
+	}
+	if c.MaxPayloadBytes < 1024 || c.MaxPayloadBytes > 1024*1024 {
+		return fmt.Errorf("config: payload limit must be between 1 KiB and 1 MiB")
+	}
+	if !filepath.IsAbs(c.DataDir) || !filepath.IsAbs(c.DatabasePath) || !filepath.IsAbs(c.PolicyFile) {
+		return fmt.Errorf("config: storage paths must be absolute")
+	}
+	return nil
 }

@@ -4,8 +4,9 @@
 // sanitized environments, bounded output, and execution timeouts.
 //
 // In Enforce mode, workers run inside Docker Linux containers with:
-//   --network none, --read-only, --cap-drop ALL, --user 65534,
-//   --pids-limit 64, --memory 256m, --cpus 0.5, --security-opt no-new-privileges
+//
+//	--network none, --read-only, --cap-drop ALL, --user 65534,
+//	--pids-limit 64, --memory 256m, --cpus 0.5, --security-opt no-new-privileges
 //
 // If Enforce mode is requested and Docker is unavailable, the supervisor
 // REFUSES to start and returns ISOLATION_UNAVAILABLE. It NEVER silently
@@ -29,23 +30,23 @@ import (
 type WorkerStatus string
 
 const (
-	WorkerPending    WorkerStatus = "pending"
-	WorkerRunning    WorkerStatus = "running"
-	WorkerStopped    WorkerStatus = "stopped"
-	WorkerFailed     WorkerStatus = "failed"
+	WorkerPending     WorkerStatus = "pending"
+	WorkerRunning     WorkerStatus = "running"
+	WorkerStopped     WorkerStatus = "stopped"
+	WorkerFailed      WorkerStatus = "failed"
 	WorkerUnsupported WorkerStatus = "unsupported"
 )
 
 // WorkerManifest defines a trusted worker configuration.
 // Executable paths and argument lists must be fixed — not agent-controlled.
 type WorkerManifest struct {
-	ID              string        `yaml:"id"`
-	ExecutablePath  string        `yaml:"executable_path"`
-	Args            []string      `yaml:"args"`
-	TimeoutSeconds  int           `yaml:"timeout_seconds"`
-	MaxOutputBytes  int64         `yaml:"max_output_bytes"`
-	AllowedEnvKeys  []string      `yaml:"allowed_env_keys"` // allowlist of env keys to pass through
-	RequireEnforce  bool          `yaml:"require_enforce"`
+	ID             string   `yaml:"id"`
+	ExecutablePath string   `yaml:"executable_path"`
+	Args           []string `yaml:"args"`
+	TimeoutSeconds int      `yaml:"timeout_seconds"`
+	MaxOutputBytes int64    `yaml:"max_output_bytes"`
+	AllowedEnvKeys []string `yaml:"allowed_env_keys"` // allowlist of env keys to pass through
+	RequireEnforce bool     `yaml:"require_enforce"`
 }
 
 // IsolationInfo describes the runtime isolation capability.
@@ -81,7 +82,9 @@ func DetectIsolation() *IsolationInfo {
 			info.WSLAvailable = true
 		}
 	}
-	info.EnforceReady = info.DockerAvailable
+	// A responding daemon alone is insufficient evidence of effective worker
+	// restrictions. The gateway has no verified container execution path yet.
+	info.EnforceReady = false
 	if !info.EnforceReady {
 		info.Message = "Enforce mode (Mode C) requires Docker with Linux container support. Docker is not available on this host. Refuse Enforce mode activation with ISOLATION_UNAVAILABLE."
 	} else {
@@ -110,7 +113,7 @@ func ValidateManifest(m *WorkerManifest) error {
 		return fmt.Errorf("isolation: worker %q: executable_path is required", m.ID)
 	}
 	// Reject agent-controllable dynamic paths or shell expansions.
-	if strings.ContainsAny(m.ExecutablePath, "$`\\n|&;<>(){}") {
+	if strings.ContainsAny(m.ExecutablePath, "$`\r\n|&;<>(){}") {
 		return fmt.Errorf("isolation: worker %q: executable_path contains forbidden characters", m.ID)
 	}
 	// Require absolute paths.
@@ -120,9 +123,6 @@ func ValidateManifest(m *WorkerManifest) error {
 	// Verify executable exists.
 	if _, err := os.Stat(m.ExecutablePath); err != nil {
 		return fmt.Errorf("isolation: worker %q: executable not found at %q", m.ID, m.ExecutablePath)
-	}
-	if m.RequireEnforce && !m.requiresEnforceMode() {
-		return fmt.Errorf("isolation: worker %q requires Enforce mode but it is not available", m.ID)
 	}
 	return nil
 }
@@ -134,7 +134,10 @@ func (s *Supervisor) LaunchNative(ctx context.Context, m *WorkerManifest) (*exec
 	if err := ValidateManifest(m); err != nil {
 		return nil, err
 	}
-	if s.cfg.Mode == config.ModeEnforce && !s.isolation.EnforceReady {
+	if s == nil || s.cfg == nil || s.isolation == nil {
+		return nil, fmt.Errorf("isolation: missing trusted runtime state")
+	}
+	if s.cfg.Mode == config.ModeEnforce || m.RequireEnforce {
 		return nil, fmt.Errorf("ISOLATION_UNAVAILABLE: Enforce mode requested but Docker is not available on this host (%s). Refusing to launch worker without isolation.", s.isolation.Platform)
 	}
 

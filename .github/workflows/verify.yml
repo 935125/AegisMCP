@@ -1,0 +1,83 @@
+name: Verify candidate (no publication)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      # Pins verified against the upstream actions repositories, not mutable tags.
+      # https://github.com/actions/checkout/releases/tag/v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # https://github.com/actions/setup-go/releases/tag/v7.0.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false
+      # https://github.com/actions/setup-node/releases/tag/v7.1.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install locked frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Build candidate with verification and manifests
+        shell: pwsh
+        run: ./scripts/Build-Aegis.ps1
+      - name: Deterministic local daemon and MCP demonstration
+        shell: pwsh
+        run: ./scripts/Demo-Aegis.ps1
+      - name: Dependency audit
+        working-directory: web
+        run: npm audit --audit-level=moderate
+      - name: Go vulnerability audit
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: Install browser test dependency
+        working-directory: web
+        run: npx playwright install chromium
+      - name: Browser product verification
+        working-directory: web
+        run: npm run test:e2e
+      # Build outputs remain private workflow artifacts; no release/push step.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-review-candidate-${{ github.sha }}
+          path: |
+            bin/aegis.exe
+            bin/release-manifest.json
+            bin/CHECKSUMS.sha256
+            bin/dependency-inventory.json
+            bin/sbom.spdx.json
+            bin/frontend-package-lock.json
+            bin/source-files.sha256
+          if-no-files-found: error
+          retention-days: 7
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Core race detection (Windows DPAPI tests explicitly skip)
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 -timeout 180s ./internal/... ./test/...

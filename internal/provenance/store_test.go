@@ -90,6 +90,61 @@ func TestSecretNonExportable(t *testing.T) {
 	}
 }
 
+func TestTrustedTransformRedactionDoesNotDeclassify(t *testing.T) {
+	store := provenance.NewStore(1000)
+	conf, _ := store.Register("ctx-1", identity.ClassConfidential, "source", nil, []byte("classified payload"), time.Hour, 1)
+
+	// Perform REDACTION transformation
+	redacted, err := store.Transform([]string{conf.ID}, provenance.TransformRedact, "ctx-1", []byte("[REDACTED]"), time.Hour, 1)
+	if err != nil {
+		t.Fatalf("Transform: %v", err)
+	}
+
+	// Invariant: Redaction alone NEVER lowers classification!
+	if redacted.Classification != identity.ClassConfidential {
+		t.Fatalf("SECURITY VIOLATION: redaction lowered classification to %v, expected confidential", redacted.Classification)
+	}
+
+	// Attempt to export redacted object to public sink must still be DENIED
+	err = store.EvaluateTransfer(redacted.ID, "ctx-1", "public")
+	if err == nil {
+		t.Fatal("SECURITY VIOLATION: redacted object was permitted to export to public destination")
+	}
+}
+
+func TestCallerBooleanCannotAuthorizeDeclassification(t *testing.T) {
+	store := provenance.NewStore(1000)
+	conf, _ := store.Register("ctx-1", identity.ClassConfidential, "source", nil, []byte("confidential report"), time.Hour, 1)
+
+	// 1. Unauthorized declassification attempt (policyAllowed = false) must FAIL CLOSED
+	_, err := store.Declassify(conf.ID, "ctx-1", identity.ClassPublic, "Agent says it's ok", false, 1)
+	if err == nil {
+		t.Fatal("SECURITY VIOLATION: unauthorized declassification succeeded without policy permission")
+	}
+
+	// A fabricated boolean and human-sounding text must not authorize a
+	// downgrade without a real policy/destination/human-evidence verifier.
+	declass, err := store.Declassify(conf.ID, "ctx-1", identity.ClassPublic, "Approved by Security Reviewer Alice ticket SEC-404", true, 1)
+	if err == nil || declass != nil {
+		t.Fatal("caller assertion authorized declassification without verified evidence")
+	}
+}
+
+func TestLineageGraphAncestors(t *testing.T) {
+	store := provenance.NewStore(1000)
+	root, _ := store.Register("ctx-1", identity.ClassInternal, "root.doc", nil, []byte("root"), time.Hour, 1)
+	mid, _ := store.Transform([]string{root.ID}, provenance.TransformFilter, "ctx-1", []byte("mid"), time.Hour, 1)
+	leaf, _ := store.Transform([]string{mid.ID}, provenance.TransformProject, "ctx-1", []byte("leaf"), time.Hour, 1)
+
+	ancestors, err := store.Ancestors(leaf.ID)
+	if err != nil {
+		t.Fatalf("Ancestors: %v", err)
+	}
+	if len(ancestors) != 3 {
+		t.Errorf("expected 3 nodes in lineage graph, got %d", len(ancestors))
+	}
+}
+
 func hasPrefix(s, prefix string) bool {
 	return len(s) >= len(prefix) && s[:len(prefix)] == prefix
 }

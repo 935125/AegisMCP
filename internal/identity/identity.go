@@ -1,9 +1,15 @@
 // Package identity resolves and validates the trusted principal and
 // application-level authorization context for each gateway request.
+//
+// SECURITY INVARIANT: Session context and taint classifications must be bound
+// to trusted transport connections. Callers and agents must NEVER be allowed
+// to reset or downgrade their taint state by providing arbitrary session IDs.
 package identity
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"sync"
 	"time"
@@ -18,27 +24,10 @@ type Principal struct {
 	Tags []string
 }
 
-// AuthorizationContext is a request-scoped security context that accumulates
-// taint state across the lifecycle of a session or task.
-type AuthorizationContext struct {
-	mu sync.RWMutex
-
-	ID        string
-	Principal *Principal
-	CreatedAt time.Time
-	ExpiresAt time.Time
-
-	// TaintClassification is the high-water classification of data that has
-	// been exposed raw to the LLM context window in this session.
-	// See ADR-003 in docs/DECISIONS.md.
-	TaintClassification Classification
-
-	// ActiveMode is the execution mode under which this context was created.
-	ActiveMode config.ExecutionMode
-}
-
 // Classification represents the AegisMCP data sensitivity lattice.
-// A higher numeric value means more sensitive.
+// A higher numeric value means strictly more sensitive.
+//
+// PUBLIC (0) < INTERNAL (1) < CONFIDENTIAL (2) < RESTRICTED (3) < SECRET (4)
 type Classification uint8
 
 const (
@@ -46,7 +35,7 @@ const (
 	ClassInternal     Classification = 1
 	ClassConfidential Classification = 2
 	ClassRestricted   Classification = 3
-	ClassSecret       Classification = 4 // non-exportable credential objects only
+	ClassSecret       Classification = 4 // Non-exportable credential objects only
 )
 
 // String returns the canonical classification name.
@@ -81,11 +70,40 @@ func ParseClassification(s string) (Classification, error) {
 	case "secret":
 		return ClassSecret, nil
 	default:
-		return ClassPublic, fmt.Errorf("identity: unknown classification %q", s)
+		return ClassSecret, fmt.Errorf("identity: unknown classification %q", s)
 	}
 }
 
+// Join computes the least upper bound (join) of two classifications in the lattice:
+// Join(c1, c2) = max(c1, c2).
+func Join(c1, c2 Classification) Classification {
+	if c1 > c2 {
+		return c1
+	}
+	return c2
+}
+
+// AuthorizationContext is a transport-scoped security context that accumulates
+// exposure and taint state across the entire lifecycle of an agent session.
+type AuthorizationContext struct {
+	mu sync.RWMutex
+
+	ID        string
+	Principal *Principal
+	CreatedAt time.Time
+	ExpiresAt time.Time
+
+	// TaintClassification tracks the high-water classification of data that has
+	// been exposed raw to the model prompt/context window.
+	// See docs/LINEAGE_LOSS_AND_CONTEXT_EXPOSURE.md.
+	TaintClassification Classification
+
+	// ActiveMode is the execution mode under which this context was created.
+	ActiveMode config.ExecutionMode
+}
+
 // ElevateTaint atomically raises the context taint classification to at least c.
+// Taint is monotonic: once elevated, it cannot be lowered except by authorized declassification.
 func (a *AuthorizationContext) ElevateTaint(c Classification) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -127,7 +145,7 @@ func FromContext(ctx context.Context) *AuthorizationContext {
 	return ac
 }
 
-// Resolver creates and validates AuthorizationContexts.
+// Resolver creates and manages trusted AuthorizationContexts bound to connections.
 type Resolver struct {
 	mode config.ExecutionMode
 	mu   sync.RWMutex
@@ -142,34 +160,55 @@ func NewResolver(mode config.ExecutionMode) *Resolver {
 	}
 }
 
-// Resolve creates or retrieves the AuthorizationContext for a session ID.
-// For the initial implementation, any non-empty session ID resolves to a
-// developer principal. Future phases extend this with real authentication.
+// CreateConnectionContext creates a brand new trusted AuthorizationContext bound to
+// an application or connection lifecycle. The returned ID is cryptographically random.
+func (r *Resolver) CreateConnectionContext(principalID, principalName string) *AuthorizationContext {
+	if principalID == "" {
+		panic("identity: trusted principal is required")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		panic("identity: secure context generation unavailable")
+	}
+	id := "ctx_" + hex.EncodeToString(raw)
+
+	ac := &AuthorizationContext{
+		ID: id,
+		Principal: &Principal{
+			ID:   principalID,
+			Name: principalName,
+			Tags: []string{"local", "trusted-transport"},
+		},
+		CreatedAt:           time.Now(),
+		ExpiresAt:           time.Now().Add(24 * time.Hour),
+		TaintClassification: ClassPublic,
+		ActiveMode:          r.mode,
+	}
+	r.ctxs[id] = ac
+	return ac
+}
+
+// Resolve retrieves an existing AuthorizationContext by ID.
+// If not found, it returns an error instead of silently creating an untainted context.
 func (r *Resolver) Resolve(sessionID string) (*AuthorizationContext, error) {
 	if sessionID == "" {
 		return nil, fmt.Errorf("identity: empty session ID")
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if ac, ok := r.ctxs[sessionID]; ok {
-		if ac.IsExpired() {
-			delete(r.ctxs, sessionID)
-			return nil, fmt.Errorf("identity: session %q expired", sessionID)
-		}
-		return ac, nil
+	r.mu.RLock()
+	ac, ok := r.ctxs[sessionID]
+	r.mu.RUnlock()
+
+	if !ok {
+		return nil, fmt.Errorf("identity: session %q not found or expired; context creation is restricted to transport initiation", sessionID)
 	}
-	ac := &AuthorizationContext{
-		ID: sessionID,
-		Principal: &Principal{
-			ID:   "developer",
-			Name: "Developer (default)",
-			Tags: []string{"local"},
-		},
-		CreatedAt:           time.Now(),
-		ExpiresAt:           time.Now().Add(8 * time.Hour),
-		TaintClassification: ClassPublic,
-		ActiveMode:          r.mode,
+	if ac.IsExpired() {
+		r.mu.Lock()
+		delete(r.ctxs, sessionID)
+		r.mu.Unlock()
+		return nil, fmt.Errorf("identity: session %q expired", sessionID)
 	}
-	r.ctxs[sessionID] = ac
 	return ac, nil
 }

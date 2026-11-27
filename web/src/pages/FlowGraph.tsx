@@ -89,10 +89,10 @@ export const FlowGraph: React.FC = () => {
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {objects.map((obj, idx) => {
-                const c = getClassificationLabel(obj.Classification);
+                const c = getClassificationLabel(obj.classification);
                 return (
                   <div
-                    key={obj.ID}
+                    key={obj.id}
                     className="bg-charcoal-900 border border-charcoal-700 rounded p-4 font-mono text-xs space-y-2 relative"
                   >
                     <div className="flex justify-between items-center">
@@ -102,16 +102,16 @@ export const FlowGraph: React.FC = () => {
                       </span>
                     </div>
 
-                    <div className="text-slate-200 font-bold truncate" title={obj.ID}>
-                      {obj.ID}
+                    <div className="text-slate-200 font-bold truncate" title={obj.id}>
+                      {obj.id}
                     </div>
 
                     <div className="text-[11px] text-slate-400 space-y-0.5">
-                      <div>Source: <span className="text-blue-300">{obj.Source}</span></div>
-                      <div>Context: <span className="text-slate-300">{obj.ContextID}</span></div>
-                      <div>Parents: <span className="text-slate-300">{obj.Parents?.length || 0}</span></div>
+                      <div>Source: <span className="text-blue-300">{obj.source}</span></div>
+                      <div>Context: <span className="text-slate-300">{obj.context_id}</span></div>
+                      <div>Parents: <span className="text-slate-300">{obj.parents?.length || 0}</span></div>
                       <div className="text-[10px] text-slate-500 truncate">
-                        Hash: {obj.ContentHash}
+                        Hash: {obj.content_hash}
                       </div>
                     </div>
                   </div>

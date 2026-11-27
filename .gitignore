@@ -5,8 +5,10 @@ bin/
 *.db-shm
 *.db-wal
 *.log
-D:\GoToolchain\
+/GoToolchain/
 web/node_modules/
 web/dist/
 .aegismcp/
 *.tmp
+.cache/
+artifacts/

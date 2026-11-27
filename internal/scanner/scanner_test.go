@@ -95,7 +95,7 @@ func TestBenignSHA256Hash(t *testing.T) {
 
 func TestBenignNpmIntegrityHash(t *testing.T) {
 	s := newScanner(nil)
-	result := s.Scan(`"integrity":"sha512-abc123+/defghij="`  )
+	result := s.Scan(`"integrity":"sha512-abc123+/defghij="`)
 	if result.Blocked {
 		t.Errorf("false positive: npm integrity hash should not be blocked (reason: %s)", result.Reason)
 	}

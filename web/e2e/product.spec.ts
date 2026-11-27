@@ -1,0 +1,157 @@
+import { test, expect } from '@playwright/test';
+import { spawn, ChildProcess } from 'node:child_process';
+import { mkdtemp, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { createServer } from 'node:net';
+import { existsSync } from 'node:fs';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+let service: ChildProcess;
+let client: Client;
+let configPath: string;
+let baseURL: string;
+let admin: string;
+let stateDir: string;
+let stderr = '';
+const binary = process.env.AEGIS_E2E_BINARY || resolve(existsSync(resolve('../bin/aegis-e2e.exe')) ? '../bin/aegis-e2e.exe' : '../bin/aegis.exe');
+const screenshots = resolve('../artifacts/verification/screenshots');
+
+async function startService() {
+  service = spawn(binary, ['daemon', '--config', configPath], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+  service.stderr?.on('data', data => { stderr += data.toString(); });
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try { if ((await fetch(baseURL + '/api/v1/health')).ok) return; } catch { /* bounded startup retry */ }
+    if (service.exitCode !== null) throw new Error('daemon startup failed: ' + stderr);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  throw new Error('daemon startup timeout');
+}
+async function stopService() {
+  if (!service || service.exitCode !== null) return;
+  const exited = new Promise<void>(resolve => service.once('exit', () => resolve()));
+  const response = await fetch(baseURL + '/api/v1/shutdown', { method: 'POST', headers: { Authorization: 'Bearer ' + admin } });
+  expect(response.status).toBe(200);
+  await exited;
+}
+async function connectClient() {
+  client = new Client({ name: 'aegis-official-sdk-e2e', version: '1.0.0' });
+  await client.connect(new StdioClientTransport({ command: binary, args: ['serve', '--config', configPath], stderr: 'pipe' }));
+}
+async function tool(name: string, args: Record<string, unknown>) {
+  const result = await client.callTool({ name, arguments: args });
+  return result as { isError?: boolean; structuredContent?: Record<string, any>; content: Array<{ type: string; text?: string }> };
+}
+async function authenticate(page: import('@playwright/test').Page) {
+  await page.getByRole('button', { name: 'Set Token', exact: true }).click();
+  await page.getByPlaceholder('Management Token...').fill(admin);
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+}
+
+test.beforeAll(async () => {
+  await mkdir(resolve('../artifacts/e2e-runs'), { recursive: true });
+  await mkdir(screenshots, { recursive: true });
+  stateDir = await mkdtemp(resolve('../artifacts/e2e-runs/run-'));
+  const port = await new Promise<number>(resolve => { const server = createServer(); server.listen(0, '127.0.0.1', () => { const address = server.address() as { port: number }; server.close(() => resolve(address.port)); }); });
+  baseURL = `http://127.0.0.1:${port}`;
+  configPath = resolve(stateDir, 'aegis.yaml');
+  await writeFile(configPath, `version: 1\nmode: broker\nmanagement_addr: 127.0.0.1\nmanagement_port: ${port}\ndata_dir: ${JSON.stringify(stateDir)}\ndatabase_path: ${JSON.stringify(resolve(stateDir, 'audit.db'))}\npolicy_file: ${JSON.stringify(resolve(stateDir, 'policy.yaml'))}\nmax_payload_bytes: 1048576\ndemo:\n  enabled: true\n  label: SYNTHETIC\n`);
+  await startService();
+  admin = (await readFile(resolve(stateDir, 'mgmt.token'), 'utf8')).trim();
+  await connectClient();
+});
+test.afterAll(async () => {
+  if (client) await client.close();
+  await stopService();
+  // Tokens never enter logs or screenshots; only credential-free diagnostics persist.
+  expect(stderr).not.toContain(admin);
+  await writeFile(resolve('../artifacts/verification/browser-daemon-stderr.txt'), stderr);
+});
+
+test('official MCP client and real dashboard complete the protected synthetic workflow', async ({ page, request }) => {
+  expect((await request.get(baseURL + '/api/v1/status')).status()).toBe(401);
+  await page.goto(baseURL);
+  await expect(page.getByRole('alert')).toContainText('Authentication required');
+  await authenticate(page);
+  await expect(page.getByText('SYNTHETIC DEMONSTRATION', { exact: false })).toBeVisible();
+  await page.screenshot({ path: resolve(screenshots, '01-overview.png'), fullPage: true });
+
+  const discovery = await client.listTools();
+  expect(discovery.tools.map(tool => tool.name)).toContain('database__query');
+  expect(discovery.tools.map(tool => tool.name)).not.toContain('aegis_approve');
+  const publicRead = await tool('aegis_read_document', { resource: 'demo/public-document' });
+  expect(publicRead.isError).not.toBe(true);
+  expect(publicRead.structuredContent?.content).toBeUndefined();
+  const handle = publicRead.structuredContent!.handle;
+  const pending = await tool('aegis_publish_issue', { handle, destination: 'demo/repo' });
+  expect(pending.structuredContent?.status).toBe('approval_required');
+
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await page.getByRole('button', { name: /Approval Center/ }).click();
+  await expect(page.getByText(pending.structuredContent!.challenge_id, { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Approve Operation', exact: true }).click();
+  await expect(page.getByText('Challenge approved successfully.', { exact: false })).toBeVisible();
+  const exact = { handle, destination: 'demo/repo', challenge_id: pending.structuredContent!.challenge_id };
+  expect((await tool('aegis_publish_issue', exact)).structuredContent?.status).toBe('published');
+  expect((await tool('aegis_publish_issue', exact)).isError).toBe(true);
+  await page.screenshot({ path: resolve(screenshots, '02-approval.png'), fullPage: true });
+
+  const confidential = await tool('aegis_read_document', { resource: 'demo/confidential-document' });
+  const transformed = await tool('aegis_transform_document', { handles: [confidential.structuredContent!.handle], operation: 'redact', options: { redact: ['Synthetic'] } });
+  expect(transformed.structuredContent?.classification).toBe('confidential');
+  expect((await tool('aegis_publish_issue', { handle: transformed.structuredContent!.handle, destination: 'demo/repo' })).isError).toBe(true);
+  await page.getByRole('button', { name: 'Info Flow Graph', exact: true }).click();
+  await page.getByPlaceholder('Enter opaque handle', { exact: false }).fill(transformed.structuredContent!.handle);
+  await page.getByRole('button', { name: 'Trace Lineage', exact: true }).click();
+  await expect(page.getByText('Lineage Graph (2 nodes)')).toBeVisible();
+  await page.screenshot({ path: resolve(screenshots, '03-lineage.png'), fullPage: true });
+
+  await page.getByRole('button', { name: 'Capability Policies', exact: true }).click();
+  await expect(page.getByText('mock-reader', { exact: true })).toBeVisible();
+  await page.locator('textarea').fill('version: 2\ndefault: deny\ncapabilities: []\n');
+  await page.getByRole('button', { name: 'Validate Syntax', exact: true }).click();
+  await expect(page.getByText('Schema Valid', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Policy Replay', exact: true }).click();
+  await page.locator('textarea').fill('version: 2\ndefault: deny\ncapabilities: []\n');
+  await page.getByRole('button', { name: 'Simulate Historical Decisions', exact: true }).click();
+  await expect(page.getByText('Historical Decisions Evaluated:', { exact: true })).toBeVisible();
+  await page.screenshot({ path: resolve(screenshots, '04-replay.png'), fullPage: true });
+
+  const worker = await tool('database__query', { table: 'synthetic_records' });
+  expect(worker.isError).not.toBe(true);
+  await tool('aegis_read_document', { resource: 'demo/confidential-document', expose_raw: true });
+  expect((await tool('aegis_publish_issue', { content: 'paraphrased unmanaged output', destination: 'demo/repo', session_id: 'invented-context' })).isError).toBe(true);
+
+  for (const label of ['Overview', 'Live Events', 'Credential Vault', 'Worker Isolation', 'Diagnostics & Settings']) {
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await expect(page.locator('main h1').first()).toBeVisible().catch(async () => { await expect(page.locator('main')).toContainText('AegisMCP'); });
+  }
+  await page.getByRole('button', { name: 'Live Events', exact: true }).click();
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(page.getByText('DATA_FLOW_DENIED', { exact: true }).first()).toBeVisible();
+  await page.screenshot({ path: resolve(screenshots, '05-events.png'), fullPage: true });
+
+  // Authenticated SSE is a real backend stream; no bearer token appears in URL.
+  const streamController = new AbortController();
+  const stream = await fetch(baseURL + '/api/v1/events/stream', { headers: { Authorization: 'Bearer ' + admin }, signal: streamController.signal });
+  expect(stream.status).toBe(200);
+  const reader = stream.body!.getReader();
+  expect(new TextDecoder().decode((await reader.read()).value)).toContain('event: connected');
+  await tool('aegis_security_status', {});
+  // Generate a durable auth decision, then inspect the streamed frame.
+  await tool('aegis_read_document', { resource: 'demo/public-document' });
+  const frame = new TextDecoder().decode((await reader.read()).value);
+  expect(frame).toContain('event: audit'); streamController.abort(); await reader.cancel().catch(() => {});
+
+  await client.close(); await stopService(); await startService(); await connectClient();
+  const afterRestart = await tool('aegis_security_status', {});
+  expect(afterRestart.structuredContent?.taint).toBe('restricted');
+  const events = await request.get(baseURL + '/api/v1/events', { headers: { Authorization: 'Bearer ' + admin } });
+  expect((await events.json()).count).toBeGreaterThan(10);
+  await page.reload();
+  await expect(page.getByRole('alert')).toContainText('Authentication required');
+  await authenticate(page);
+  expect(await page.evaluate(() => localStorage.getItem('aegis_mgmt_token'))).toBeNull();
+  await page.screenshot({ path: resolve(screenshots, '06-restart.png'), fullPage: true });
+});

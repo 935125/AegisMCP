@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,6 +50,10 @@ flow_rules:
     destination_classification: public
     allowed: false
 `
+
+// This policy is confined to isolated policy-component measurements. It has no
+// RPM budget, so these numbers explicitly exclude rate limiting, broker checks,
+// transport, approvals and durable persistence. Production policy is unchanged.
 
 func BenchmarkPolicyEvaluation(b *testing.B) {
 	pf, err := policy.Parse([]byte(samplePolicyYAML))
@@ -175,21 +181,29 @@ func BenchmarkConcurrentPolicyEvaluation(b *testing.B) {
 	pf, _ := policy.Parse([]byte(samplePolicyYAML))
 	eng, _ := policy.NewEngine(pf)
 
-	concurrencyLevels := []int{1, 10, 50, 100}
+	concurrencyLevels := []int{1, 10, 25, 50, 100}
 	for _, c := range concurrencyLevels {
 		b.Run(fmt.Sprintf("Concurrency-%d", c), func(b *testing.B) {
-			b.SetParallelism(c)
-			b.RunParallel(func(pb *testing.PB) {
-				req := &policy.Request{
-					Principal: "developer",
-					Provider:  "mockapi",
-					Action:    "document.read",
-					Resource:  "demo/doc",
-				}
-				for pb.Next() {
-					_ = eng.Evaluate(req)
-				}
-			})
+			b.ReportMetric(float64(c), "configured-workers")
+			var wg sync.WaitGroup
+			for worker := 0; worker < c; worker++ {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					req := &policy.Request{
+						Principal: "developer",
+						Provider:  "mockapi",
+						Action:    "document.read",
+						Resource:  "demo/doc",
+					}
+					for i := worker; i < b.N; i += c {
+						if !eng.Evaluate(req).Allowed {
+							b.Error("unexpected policy denial")
+						}
+					}
+				}(worker)
+			}
+			wg.Wait()
 		})
 	}
 }
@@ -231,11 +245,5 @@ func TestLatencyDistributionReport(t *testing.T) {
 }
 
 func sortDurations(d []time.Duration) {
-	for i := 0; i < len(d); i++ {
-		for j := i + 1; j < len(d); j++ {
-			if d[i] > d[j] {
-				d[i], d[j] = d[j], d[i]
-			}
-		}
-	}
+	sort.Slice(d, func(i, j int) bool { return d[i] < d[j] })
 }

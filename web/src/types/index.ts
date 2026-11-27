@@ -6,6 +6,13 @@ export interface SecurityStatus {
   wsl: boolean;
   enforce_ready: boolean;
   objects: number;
+  version: string;
+  platform: string;
+  synthetic_demo: boolean;
+  vault_storage: string;
+  management_port: number;
+  audit_available: boolean;
+  worker_isolation: string;
 }
 
 export interface SecurityEvent {
@@ -93,13 +100,15 @@ export interface CredentialMetadata {
 }
 
 export interface ProvenanceObject {
-  ID: string;
-  ContextID: string;
-  Classification: number;
-  Source: string;
-  Parents: string[];
-  ContentHash: string;
-  CreatedAt: string;
-  ExpiresAt: string;
-  PolicyVersion: number;
+  id: string;
+  context_id: string;
+  classification: number;
+  source: string;
+  parents: string[];
+  content_hash: string;
+  created_at: string;
+  expires_at: string;
+  policy_version: number;
+  transformation: string;
+  lineage_verified: boolean;
 }

@@ -2,11 +2,8 @@
 package scanner
 
 import (
-	"crypto/subtle"
-	"encoding/base64"
 	"fmt"
 	"math"
-	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -20,18 +17,18 @@ import (
 type DetectionType string
 
 const (
-	DetectionRegisteredSecret  DetectionType = "REGISTERED_SECRET"
-	DetectionKnownPattern      DetectionType = "KNOWN_CREDENTIAL_PATTERN"
-	DetectionHighEntropy       DetectionType = "HIGH_ENTROPY_TOKEN"
-	DetectionUnknown           DetectionType = "UNKNOWN_CONTENT"
+	DetectionRegisteredSecret DetectionType = "REGISTERED_SECRET"
+	DetectionKnownPattern     DetectionType = "KNOWN_CREDENTIAL_PATTERN"
+	DetectionHighEntropy      DetectionType = "HIGH_ENTROPY_TOKEN"
+	DetectionUnknown          DetectionType = "UNKNOWN_CONTENT"
 )
 
 // ScanResult is the outcome of a DLP scan.
 type ScanResult struct {
-	Blocked         bool
-	DetectionType   DetectionType
-	RedactedEvidence string   // e.g. "ghp_***...*** (10 chars redacted)"
-	Reason          string
+	Blocked          bool
+	DetectionType    DetectionType
+	RedactedEvidence string // fixed marker; never a credential fragment
+	Reason           string
 }
 
 // ---- Known Credential Patterns --------------------------------------------
@@ -59,36 +56,40 @@ var knownPatterns = []*regexp.Regexp{
 
 var benignPatterns = []*regexp.Regexp{
 	// UUIDs (8-4-4-4-12 hex)
-	regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`),
+	regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`),
 	// 40-char hex (Git SHA-1)
 	regexp.MustCompile(`(?i)^[0-9a-f]{40}$`),
 	// 64-char hex (SHA-256)
 	regexp.MustCompile(`(?i)^[0-9a-f]{64}$`),
 	// npm package hash (sha512-base64)
-	regexp.MustCompile(`sha(?:256|384|512)-[A-Za-z0-9+/]+=*`),
+	regexp.MustCompile(`^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$`),
 }
 
 // ---- Entropy Analysis -------------------------------------------------------
 
 const (
-	entropyThreshold = 4.5    // bits/character — above this triggers high-entropy alert
-	minTokenLength   = 20     // only check tokens longer than this
-	maxTokenLength   = 512    // ignore huge blobs (not a secret)
+	entropyThreshold = 4.5 // bits/character â€” above this triggers high-entropy alert
+	minTokenLength   = 20  // only check tokens longer than this
+	maxTokenLength   = 512 // entropy heuristic only; signatures/exact matches still cover larger values
 )
 
 func shannonEntropy(s string) float64 {
 	if len(s) == 0 {
 		return 0
 	}
-	freq := make(map[rune]float64)
-	for _, r := range s {
-		freq[r]++
+	// Entropy is only applied after printable ASCII validation. A fixed table
+	// avoids a heap-allocated rune map for every repeated business identifier.
+	var freq [256]uint16
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
 	}
 	entropy := 0.0
-	total := float64(len([]rune(s)))
+	total := float64(len(s))
 	for _, count := range freq {
-		p := count / total
-		entropy -= p * math.Log2(p)
+		if count > 0 {
+			p := float64(count) / total
+			entropy -= p * math.Log2(p)
+		}
 	}
 	return entropy
 }
@@ -104,39 +105,58 @@ func isBenign(token string) bool {
 
 // ---- Registered Secret Registry -------------------------------------------
 
-// Registry holds normalized representations of vault secrets for comparison.
+// Registry holds exact byte representations of vault secrets for comparison.
 // Actual plaintext secret values are NEVER logged or returned.
 type Registry struct {
 	mu      sync.RWMutex
-	secrets [][]byte // normalized tokens for constant-time comparison
+	secrets [][]byte // exact bytes; never emitted as evidence
+	bytes   int
+	invalid bool
+	version uint64
 }
 
-// Register adds a secret's normalized value to the scan registry.
-// secretValue should be the raw vault secret — it is stored in memory only.
-func (r *Registry) Register(secretValue string) {
+// Register adds a secret's exact value to the bounded scan registry.
+// secretValue should be the raw vault secret â€” it is stored in memory only.
+func (r *Registry) Register(secretValue string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.secrets = append(r.secrets, []byte(strings.TrimSpace(secretValue)))
-}
-
-// matchesRegistered reports whether payload contains any registered secret
-// using constant-time comparison to avoid timing-based oracle attacks.
-func (r *Registry) matchesRegistered(payload string) bool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	pb := []byte(payload)
-	for _, sec := range r.secrets {
-		if len(sec) == 0 {
-			continue
-		}
-		// Slide a window of len(sec) through pb.
-		for i := 0; i+len(sec) <= len(pb); i++ {
-			if subtle.ConstantTimeCompare(pb[i:i+len(sec)], sec) == 1 {
-				return true
-			}
+	if secretValue == "" || len(secretValue) > 64*1024 {
+		r.invalid = true
+		return fmt.Errorf("scanner: invalid registered secret size")
+	}
+	for _, existing := range r.secrets {
+		if string(existing) == secretValue {
+			return nil
 		}
 	}
-	return false
+	if len(r.secrets) >= 1024 || r.bytes+len(secretValue) > 1024*1024 {
+		r.invalid = true
+		return fmt.Errorf("scanner: secret registry capacity exceeded")
+	}
+	r.secrets = append(r.secrets, []byte(secretValue))
+	r.bytes += len(secretValue)
+	r.version++
+	return nil
+}
+
+// matchesRegistered checks exact byte substrings without returning matched bytes.
+// Scan decisions inherently expose a detection oracle; no timing guarantee is
+// claimed for substring search. Work and registry memory are explicitly bounded.
+func (r *Registry) matchesRegistered(payload string, state *scanState) (bool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.invalid || r.version != state.registryVersion {
+		return false, false
+	}
+	for _, sec := range r.secrets {
+		if !state.charge(len(payload)) {
+			return false, false
+		}
+		if strings.Contains(payload, string(sec)) {
+			return true, true
+		}
+	}
+	return false, true
 }
 
 // ---- Scanner ---------------------------------------------------------------
@@ -147,6 +167,7 @@ type Config struct {
 	MaxDecodeDepth  int
 	MaxDecodeBytes  int
 	ScanTimeout     time.Duration
+	MaxWorkBytes    int64
 }
 
 // DefaultConfig returns secure scan configuration.
@@ -156,13 +177,15 @@ func DefaultConfig() *Config {
 		MaxDecodeDepth:  2,
 		MaxDecodeBytes:  2 * 1024 * 1024, // 2 MiB cumulative decode budget
 		ScanTimeout:     100 * time.Millisecond,
+		MaxWorkBytes:    64 * 1024 * 1024,
 	}
 }
 
 // Scanner performs bounded deterministic DLP scanning.
 type Scanner struct {
-	cfg      *Config
-	registry *Registry
+	cfg           *Config
+	registry      *Registry
+	invalidConfig bool
 }
 
 // NewScanner creates a Scanner with the given config and secret registry.
@@ -173,122 +196,34 @@ func NewScanner(cfg *Config, reg *Registry) *Scanner {
 	if reg == nil {
 		reg = &Registry{}
 	}
-	return &Scanner{cfg: cfg, registry: reg}
-}
-
-// Scan inspects a payload string for sensitive data.
-// Never stores or returns actual secret values — only redacted evidence.
-func (s *Scanner) Scan(payload string) ScanResult {
-	if int64(len(payload)) > s.cfg.MaxPayloadBytes {
-		return ScanResult{
-			Blocked:          true,
-			DetectionType:    DetectionUnknown,
-			RedactedEvidence: fmt.Sprintf("[payload size %d exceeds limit %d]", len(payload), s.cfg.MaxPayloadBytes),
-			Reason:           "Payload exceeds maximum allowed size for DLP inspection.",
-		}
+	copy := *cfg
+	if copy.MaxWorkBytes == 0 {
+		copy.MaxWorkBytes = 64 * 1024 * 1024
 	}
-
-	done := make(chan ScanResult, 1)
-	go func() {
-		done <- s.scanInternal(payload, s.cfg.MaxDecodeDepth, s.cfg.MaxDecodeBytes)
-	}()
-	select {
-	case result := <-done:
-		return result
-	case <-time.After(s.cfg.ScanTimeout):
-		return ScanResult{
-			Blocked:         true,
-			DetectionType:   DetectionUnknown,
-			RedactedEvidence: "[scan timed out]",
-			Reason:          "DLP scan exceeded time limit — payload rejected in protected mode.",
-		}
-	}
-}
-
-func (s *Scanner) scanInternal(payload string, depthLeft int, bytesLeft int) ScanResult {
-	// 1. Registered secret match (exact, in original payload).
-	if s.registry.matchesRegistered(payload) {
-		return ScanResult{
-			Blocked:          true,
-			DetectionType:    DetectionRegisteredSecret,
-			RedactedEvidence: redact(payload, 8),
-			Reason:           "Payload contains a value matching a registered vault secret.",
-		}
-	}
-
-	// 2. Known credential pattern match.
-	for _, pat := range knownPatterns {
-		if loc := pat.FindStringIndex(payload); loc != nil {
-			matched := payload[loc[0]:loc[1]]
-			patStr := pat.String()
-			if len(patStr) > 30 {
-				patStr = patStr[:30]
-			}
-			return ScanResult{
-				Blocked:          true,
-				DetectionType:    DetectionKnownPattern,
-				RedactedEvidence: redact(matched, 6),
-				Reason:           fmt.Sprintf("Payload matches known credential pattern: %s...", patStr),
-			}
-		}
-	}
-
-	// 3. High-entropy token analysis — split on common delimiters.
-	for _, token := range tokenize(payload) {
-		if len(token) < minTokenLength || len(token) > maxTokenLength {
-			continue
-		}
-		if !isPrintableASCII(token) {
-			continue
-		}
-		if isBenign(token) {
-			continue
-		}
-		e := shannonEntropy(token)
-		if e >= entropyThreshold {
-			return ScanResult{
-				Blocked:          true,
-				DetectionType:    DetectionHighEntropy,
-				RedactedEvidence: redact(token, 6),
-				Reason:           fmt.Sprintf("High-entropy token detected (entropy=%.2f, threshold=%.2f).", e, entropyThreshold),
-			}
-		}
-	}
-
-	// 4. Bounded Base64 / URL decoding (recursive).
-	if depthLeft > 0 {
-		if decoded, ok := tryBase64Decode(payload, bytesLeft); ok {
-			bytesLeft -= len(decoded)
-			if result := s.scanInternal(decoded, depthLeft-1, bytesLeft); result.Blocked {
-				return result
-			}
-		}
-		if decoded, ok := tryURLDecode(payload); ok {
-			if result := s.scanInternal(decoded, depthLeft-1, bytesLeft); result.Blocked {
-				return result
-			}
-		}
-	}
-
-	return ScanResult{Blocked: false}
+	// Sub-millisecond wall deadlines are unsupported across Windows clock
+	// resolutions. Refuse them rather than advertise a precision we cannot enforce.
+	invalid := copy.MaxPayloadBytes <= 0 || copy.MaxPayloadBytes > 8*1024*1024 || copy.MaxDecodeDepth < 0 || copy.MaxDecodeDepth > 8 || copy.MaxDecodeBytes <= 0 || copy.MaxDecodeBytes > 16*1024*1024 || copy.ScanTimeout < time.Millisecond || copy.ScanTimeout > 5*time.Second || copy.MaxWorkBytes <= 0 || copy.MaxWorkBytes > 128*1024*1024
+	return &Scanner{cfg: &copy, registry: reg, invalidConfig: invalid}
 }
 
 // ---- Helpers ---------------------------------------------------------------
 
-func redact(s string, keepChars int) string {
-	runes := []rune(s)
-	if len(runes) <= keepChars*2 {
-		return strings.Repeat("*", len(runes))
+// forEachToken visits slices of the original payload without allocating a
+// potentially enormous []string for large payloads and concurrent requests.
+func forEachToken(s string, visit func(string) bool) bool {
+	start := -1
+	for index, r := range s {
+		delimiter := unicode.IsSpace(r) || r == ',' || r == ';' || r == '"' || r == '\'' || r == '{' || r == '}' || r == '[' || r == ']' || r == ':' || r == '='
+		if delimiter {
+			if start >= 0 && !visit(s[start:index]) {
+				return false
+			}
+			start = -1
+		} else if start < 0 {
+			start = index
+		}
 	}
-	prefix := string(runes[:keepChars])
-	return fmt.Sprintf("%s***[%d chars redacted]", prefix, len(runes)-keepChars)
-}
-
-func tokenize(s string) []string {
-	return strings.FieldsFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r == ',' || r == ';' || r == '"' || r == '\'' ||
-			r == '{' || r == '}' || r == '[' || r == ']' || r == ':' || r == '='
-	})
+	return start < 0 || visit(s[start:])
 }
 
 func isPrintableASCII(s string) bool {
@@ -298,28 +233,4 @@ func isPrintableASCII(s string) bool {
 		}
 	}
 	return true
-}
-
-func tryBase64Decode(s string, maxBytes int) (string, bool) {
-	s = strings.TrimSpace(s)
-	for _, enc := range [](*base64.Encoding){base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding} {
-		decoded, err := enc.DecodeString(s)
-		if err == nil && len(decoded) > 0 {
-			if len(decoded) > maxBytes {
-				return "", false // exceed budget
-			}
-			if isPrintableASCII(string(decoded)) {
-				return string(decoded), true
-			}
-		}
-	}
-	return "", false
-}
-
-func tryURLDecode(s string) (string, bool) {
-	decoded, err := url.QueryUnescape(s)
-	if err == nil && decoded != s {
-		return decoded, true
-	}
-	return "", false
 }

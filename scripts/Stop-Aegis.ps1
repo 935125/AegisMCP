@@ -1,22 +1,27 @@
-# Stop-Aegis.ps1 — Stop any running AegisMCP processes
-param(
-    [int]$ManagementPort = 8787
-)
-
-Write-Host "[Stop] Stopping AegisMCP processes..."
-$procs = Get-Process -Name "aegis" -ErrorAction SilentlyContinue
-if ($procs) {
-    $procs | Stop-Process -Force
-    Write-Host "[Stop] Stopped $($procs.Count) aegis process(es)."
-} else {
-    Write-Host "[Stop] No aegis processes found running."
+param([string]$DataDir = '')
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $DataDir) { $DataDir = Join-Path $repoRoot '.aegismcp' }
+$DataDir = [IO.Path]::GetFullPath($DataDir)
+$statePath = Join-Path $DataDir 'service.json'
+if (-not (Test-Path -LiteralPath $statePath)) { Write-Host '[Stop] No owned service PID state; no processes stopped.'; return }
+$state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+$service = Get-Process -Id $state.process_id -ErrorAction SilentlyContinue
+if (-not $service) {
+    Remove-Item -LiteralPath $statePath
+    Write-Host '[Stop] Removed stale PID state; no running process.'
+    return
 }
-
-# Check if management port is still listening.
-$conn = Get-NetTCPConnection -LocalPort $ManagementPort -State Listen -ErrorAction SilentlyContinue
-if ($conn) {
-    Write-Warning "[Stop] Port $ManagementPort still in use by PID $($conn.OwningProcess)."
-} else {
-    Write-Host "[Stop] Management port $ManagementPort is now free."
+$expectedBinary = Join-Path $repoRoot 'bin\aegis.exe'
+if ($service.Path -ne $expectedBinary -or $state.binary -ne $expectedBinary -or $service.StartTime.ToUniversalTime().ToString('o') -ne $state.start_time_utc) {
+    throw 'PID ownership check failed; refusing to stop another process.'
 }
-Write-Host "[Stop] Done."
+if ($state.management_port -lt 1024 -or $state.management_port -gt 65535) { throw 'Invalid management port in service state.' }
+$tokenPath = Join-Path $DataDir 'mgmt.token'
+if (-not (Test-Path -LiteralPath $tokenPath)) { throw 'Authenticated shutdown BLOCKED: management token unavailable.' }
+$adminToken = [IO.File]::ReadAllText($tokenPath).Trim()
+$url = "http://127.0.0.1:$($state.management_port)/api/v1/shutdown"
+$null = Invoke-RestMethod -Method Post -Uri $url -Headers @{Authorization="Bearer $adminToken"} -TimeoutSec 5
+if (-not $service.WaitForExit(10000)) { throw 'Graceful shutdown timed out; no force kill was performed. Inspect service logs.' }
+Remove-Item -LiteralPath $statePath
+Write-Host '[Stop] Owned service exited gracefully; audit and provenance stores closed.'

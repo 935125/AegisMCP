@@ -24,12 +24,12 @@ export const Settings: React.FC<SettingsProps> = ({ status }) => {
         <h2 className="text-xs font-bold uppercase text-slate-200">System Diagnostics</h2>
 
         <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-slate-400 text-[11px]">
-          <div>Version: <span className="text-slate-100">2.0.0</span></div>
-          <div>Operating System: <span className="text-slate-100">Windows 11 Pro</span></div>
-          <div>Execution Mode: <span className="text-emerald-400 uppercase font-bold">{status?.mode || 'broker'}</span></div>
+          <div>Version: <span className="text-slate-100">{status?.version || 'Unavailable'}</span></div>
+          <div>Platform: <span className="text-slate-100">{status?.platform || 'Unavailable'}</span></div>
+          <div>Execution Mode: <span className="text-emerald-400 uppercase font-bold">{status?.mode || 'Unavailable'}</span></div>
           <div>Audit DB: <span className="text-slate-100">SQLite (modernc.org/sqlite)</span></div>
-          <div>Hash Chaining: <span className="text-emerald-400">Active (SHA-256)</span></div>
-          <div>Management Port: <span className="text-slate-100">8787</span></div>
+          <div>Audit Persistence: <span className="text-emerald-400">{status?.audit_available ? 'Available' : 'Unavailable'}</span></div>
+          <div>Management Port: <span className="text-slate-100">{status?.management_port || 'Unavailable'}</span></div>
         </div>
       </div>
 

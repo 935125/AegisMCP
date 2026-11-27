@@ -11,42 +11,47 @@ package vault
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/dpapi"
+	"github.com/intern_ali/aegismcp/internal/scanner"
 )
 
 // CredentialMetadata describes a stored credential without exposing its value.
 type CredentialMetadata struct {
-	Alias          string    `json:"alias"`
-	Provider       string    `json:"provider"`
-	Scope          string    `json:"scope"`
-	CreatedAt      time.Time `json:"created_at"`
+	Alias          string     `json:"alias"`
+	Provider       string     `json:"provider"`
+	Scope          string     `json:"scope"`
+	CreatedAt      time.Time  `json:"created_at"`
 	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
-	RotationStatus string    `json:"rotation_status"`
-	Available      bool      `json:"available"`
+	RotationStatus string     `json:"rotation_status"`
+	Available      bool       `json:"available"`
 }
 
 // entry is the internal encrypted storage record.
 type entry struct {
-	Alias        string    `json:"alias"`
-	Provider     string    `json:"provider"`
-	Scope        string    `json:"scope"`
-	CreatedAt    time.Time `json:"created_at"`
+	Alias        string     `json:"alias"`
+	Provider     string     `json:"provider"`
+	Scope        string     `json:"scope"`
+	CreatedAt    time.Time  `json:"created_at"`
 	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
-	EncryptedB64 string    `json:"encrypted_b64"` // DPAPI-encrypted base64 value
+	EncryptedB64 string     `json:"encrypted_b64"` // DPAPI-encrypted base64 value
 }
 
 // Vault manages credential storage and retrieval.
 type Vault struct {
-	mu      sync.RWMutex
-	entries map[string]*entry // keyed by alias
-	dataDir string
-	memMode bool // true in test mode (no DPAPI, no disk)
-	memSecrets map[string]string // alias -> plaintext (test only)
+	mu          sync.RWMutex
+	entries     map[string]*entry // keyed by alias
+	dataDir     string
+	memMode     bool              // true in test mode (no DPAPI, no disk)
+	memSecrets  map[string]string // alias -> plaintext (test only)
+	resolutions uint64            // successful resolutions; contains no secret material
+	registry    *scanner.Registry
 }
 
 // NewVault creates a disk-backed, DPAPI-encrypted vault in the given data directory.
@@ -74,18 +79,60 @@ func NewMemoryVault() *Vault {
 	}
 }
 
+// AttachRegistry performs trusted startup initialization before accepting agent
+// requests. It enrolls decrypted secrets in the in-process DLP matcher, never in
+// telemetry or process environments. This is distinct from execution retrieval.
+func (v *Vault) AttachRegistry(registry *scanner.Registry) error {
+	if registry == nil {
+		return fmt.Errorf("vault: DLP registry unavailable")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	values := make([]string, 0, len(v.entries))
+	for alias, e := range v.entries {
+		value := ""
+		if v.memMode {
+			value = v.memSecrets[alias]
+		} else {
+			plain, err := dpapi.Decrypt(e.EncryptedB64)
+			if err != nil {
+				return fmt.Errorf("vault: startup DLP enrollment decryption failed")
+			}
+			value = string(plain)
+		}
+		if len(value) == 0 || len(value) > 64<<10 {
+			return fmt.Errorf("vault: invalid startup credential value")
+		}
+		values = append(values, value)
+	}
+	for _, value := range values {
+		if err := registry.Register(value); err != nil {
+			return fmt.Errorf("vault: startup DLP enrollment failed")
+		}
+	}
+	v.registry = registry
+	return nil
+}
+
 // Set stores a credential securely.
 // On Windows production paths, the value is DPAPI-encrypted before writing to disk.
 // On test/memory paths, it is stored in memory only.
 // secretValue is intentionally not logged or returned.
 func (v *Vault) Set(alias, provider, scope, secretValue string) error {
-	if alias == "" || provider == "" {
-		return fmt.Errorf("vault: alias and provider are required")
+	if !safeName(alias) || !safeName(provider) || len(scope) > 4096 || len(secretValue) == 0 || len(secretValue) > 64<<10 {
+		return fmt.Errorf("vault: invalid or unbounded credential configuration")
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
 	now := time.Now()
+	// Enroll before commit so an enrollment failure cannot install an unscanned
+	// credential. Failed persistence may retain an extra DLP match conservatively.
+	if v.registry != nil {
+		if err := v.registry.Register(secretValue); err != nil {
+			return fmt.Errorf("vault: DLP enrollment failed")
+		}
+	}
 
 	if v.memMode {
 		v.entries[alias] = &entry{
@@ -111,8 +158,17 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 		CreatedAt:    now,
 		EncryptedB64: encrypted,
 	}
+	old, exists := v.entries[alias]
 	v.entries[alias] = e
-	return v.save()
+	if err := v.save(); err != nil {
+		if exists {
+			v.entries[alias] = old
+		} else {
+			delete(v.entries, alias)
+		}
+		return err
+	}
+	return nil
 }
 
 // ResolveSecret retrieves the plaintext secret value for the given alias.
@@ -121,6 +177,39 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 func (v *Vault) ResolveSecret(alias string) (string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	return v.resolveLocked(alias)
+}
+
+// ResolveAuthorized atomically verifies credential provider and action scope
+// before retrieval, including when a credential is rotated concurrently.
+// Scopes are exact action names separated by spaces or commas; '*' is explicit.
+func (v *Vault) ResolveAuthorized(alias, provider, action string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.entries[alias]
+	if !ok || e.Provider != provider {
+		return "", fmt.Errorf("vault: credential provider scope denied")
+	}
+	allowed := false
+	for _, scope := range strings.FieldsFunc(e.Scope, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if scope == action || scope == "*" {
+			allowed = true
+		}
+	}
+	if !allowed {
+		return "", fmt.Errorf("vault: credential action scope denied")
+	}
+	return v.resolveLocked(alias)
+}
+
+// ResolutionCount exposes only a count for security side-effect verification.
+func (v *Vault) ResolutionCount() uint64 {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.resolutions
+}
+
+func (v *Vault) resolveLocked(alias string) (string, error) {
 
 	e, ok := v.entries[alias]
 	if !ok {
@@ -134,6 +223,7 @@ func (v *Vault) ResolveSecret(alias string) (string, error) {
 		}
 		now := time.Now()
 		e.LastUsedAt = &now
+		v.resolutions++
 		return secret, nil
 	}
 
@@ -143,8 +233,13 @@ func (v *Vault) ResolveSecret(alias string) (string, error) {
 		return "", fmt.Errorf("vault: DPAPI decrypt failed for alias %q: %w", alias, err)
 	}
 	now := time.Now()
+	previous := e.LastUsedAt
 	e.LastUsedAt = &now
-	_ = v.save()
+	if err := v.save(); err != nil {
+		e.LastUsedAt = previous
+		return "", fmt.Errorf("vault: credential usage persistence unavailable")
+	}
+	v.resolutions++
 	return string(plaintext), nil
 }
 
@@ -154,12 +249,17 @@ func (v *Vault) Metadata() []CredentialMetadata {
 	defer v.mu.RUnlock()
 	result := make([]CredentialMetadata, 0, len(v.entries))
 	for _, e := range v.entries {
+		var used *time.Time
+		if e.LastUsedAt != nil {
+			at := *e.LastUsedAt
+			used = &at
+		}
 		result = append(result, CredentialMetadata{
 			Alias:          e.Alias,
 			Provider:       e.Provider,
 			Scope:          e.Scope,
 			CreatedAt:      e.CreatedAt,
-			LastUsedAt:     e.LastUsedAt,
+			LastUsedAt:     used,
 			RotationStatus: "unknown",
 			Available:      true,
 		})
@@ -174,12 +274,17 @@ func (v *Vault) Remove(alias string) error {
 	if _, ok := v.entries[alias]; !ok {
 		return fmt.Errorf("vault: alias %q not found", alias)
 	}
+	old := v.entries[alias]
 	delete(v.entries, alias)
 	if v.memMode {
 		delete(v.memSecrets, alias)
 		return nil
 	}
-	return v.save()
+	if err := v.save(); err != nil {
+		v.entries[alias] = old
+		return err
+	}
+	return nil
 }
 
 // vaultFilePath returns the path of the encrypted vault index file.
@@ -207,19 +312,45 @@ func (v *Vault) save() error {
 
 // load reads existing vault entries from disk.
 func (v *Vault) load() error {
-	data, err := os.ReadFile(v.vaultFilePath())
+	file, err := os.Open(v.vaultFilePath())
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("vault: read: %w", err)
 	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (8<<20)+1))
+	if err != nil || len(data) > 8<<20 {
+		return fmt.Errorf("vault: credential index exceeds limit or cannot be read")
+	}
 	var entries []*entry
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return fmt.Errorf("vault: parse: %w", err)
 	}
+	if len(entries) > 1024 {
+		return fmt.Errorf("vault: credential index capacity exceeded")
+	}
 	for _, e := range entries {
+		if e == nil || !safeName(e.Alias) || !safeName(e.Provider) || e.EncryptedB64 == "" || len(e.EncryptedB64) > 128<<10 || len(e.Scope) > 4096 {
+			return fmt.Errorf("vault: invalid credential index entry")
+		}
+		if _, duplicate := v.entries[e.Alias]; duplicate {
+			return fmt.Errorf("vault: duplicate credential alias")
+		}
 		v.entries[e.Alias] = e
 	}
 	return nil
+}
+
+func safeName(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return value != "." && value != ".."
 }

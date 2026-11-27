@@ -1,10 +1,13 @@
-// Package telemetry implements secure, hash-chained SQLite audit persistence
-// and live Server-Sent Event streaming for AegisMCP.
+// Package telemetry implements secure, hash-chained SQLite audit persistence,
+// execution-intent pre-logging, crash recovery reconciliation, and live SSE streaming.
 //
-// SECURITY: Raw credentials, authorization headers, cookies, and confidential
-// document contents are NEVER stored. Pre-persistence redaction is enforced.
-// A SHA-256 hash chain over all records provides tamper-evidence for
-// sequential deletions or modifications — but not against full DB replacement.
+// SECURITY INVARIANTS:
+//  1. Raw credentials, authorization headers, cookies, and confidential document
+//     contents are NEVER stored in telemetry. Redaction is enforced prior to persistence.
+//  2. Every sensitive mutation records a durable EXECUTION_INTENT record before dispatch.
+//  3. Post-execution outcomes are reconciled. If a crash occurs, startup reconciliation
+//     detects incomplete operations and marks them INDETERMINATE (fail-closed auditing).
+//  4. A SHA-256 hash chain over all records provides tamper-evidence for sequential modifications.
 package telemetry
 
 import (
@@ -24,41 +27,58 @@ import (
 type EventType string
 
 const (
-	EventToolCall        EventType = "TOOL_CALL"
-	EventAuthDecision    EventType = "AUTH_DECISION"
-	EventFlowDecision    EventType = "FLOW_DECISION"
-	EventDLPScan         EventType = "DLP_SCAN"
-	EventApprovalCreated EventType = "APPROVAL_CREATED"
+	EventToolCall         EventType = "TOOL_CALL"
+	EventAuthDecision     EventType = "AUTH_DECISION"
+	EventFlowDecision     EventType = "FLOW_DECISION"
+	EventDLPScan          EventType = "DLP_SCAN"
+	EventApprovalCreated  EventType = "APPROVAL_CREATED"
 	EventApprovalConsumed EventType = "APPROVAL_CONSUMED"
-	EventBrokerExecute   EventType = "BROKER_EXECUTE"
-	EventWorkerStart     EventType = "WORKER_START"
-	EventWorkerStop      EventType = "WORKER_STOP"
-	EventPolicyReload    EventType = "POLICY_RELOAD"
-	EventSystemStartup   EventType = "SYSTEM_STARTUP"
+	EventExecutionIntent  EventType = "EXECUTION_INTENT"
+	EventExecutionOutcome EventType = "EXECUTION_OUTCOME"
+	EventBrokerExecute    EventType = "BROKER_EXECUTE"
+	EventWorkerStart      EventType = "WORKER_START"
+	EventWorkerStop       EventType = "WORKER_STOP"
+	EventPolicyReload     EventType = "POLICY_RELOAD"
+	EventSystemStartup    EventType = "SYSTEM_STARTUP"
+	EventCrashRecovery    EventType = "CRASH_RECOVERY"
 )
 
 // Event is a single redacted audit record.
 type Event struct {
-	ID               int64     `json:"id"`
-	Timestamp        time.Time `json:"timestamp"`
-	EventType        EventType `json:"event_type"`
-	Principal        string    `json:"principal"`
-	ContextID        string    `json:"context_id"`
-	Tool             string    `json:"tool,omitempty"`
-	Action           string    `json:"action,omitempty"`
-	Resource         string    `json:"resource,omitempty"`
-	Provider         string    `json:"provider,omitempty"`
-	Decision         string    `json:"decision,omitempty"`
-	DecisionCode     string    `json:"decision_code,omitempty"`
-	RedactedReason   string    `json:"redacted_reason,omitempty"`
-	ProvenanceRef    string    `json:"provenance_ref,omitempty"`
-	ApprovalRef      string    `json:"approval_ref,omitempty"`
-	PolicyVersion    int       `json:"policy_version,omitempty"`
-	ExecutionMode    string    `json:"execution_mode,omitempty"`
-	LatencyMs        int64     `json:"latency_ms,omitempty"`
-	PrevHash         string    `json:"prev_hash"`
-	EventHash        string    `json:"event_hash"`
-	Allowed          bool      `json:"allowed"`
+	ID             int64     `json:"id"`
+	Timestamp      time.Time `json:"timestamp"`
+	EventType      EventType `json:"event_type"`
+	Principal      string    `json:"principal"`
+	ContextID      string    `json:"context_id"`
+	Tool           string    `json:"tool,omitempty"`
+	Action         string    `json:"action,omitempty"`
+	Resource       string    `json:"resource,omitempty"`
+	Provider       string    `json:"provider,omitempty"`
+	Decision       string    `json:"decision,omitempty"`
+	DecisionCode   string    `json:"decision_code,omitempty"`
+	RedactedReason string    `json:"redacted_reason,omitempty"`
+	ProvenanceRef  string    `json:"provenance_ref,omitempty"`
+	ApprovalRef    string    `json:"approval_ref,omitempty"`
+	PolicyVersion  int       `json:"policy_version,omitempty"`
+	ExecutionMode  string    `json:"execution_mode,omitempty"`
+	LatencyMs      int64     `json:"latency_ms,omitempty"`
+	PrevHash       string    `json:"prev_hash"`
+	EventHash      string    `json:"event_hash"`
+	Allowed        bool      `json:"allowed"`
+	HashVersion    int       `json:"hash_version"`
+}
+
+// ExecutionIntent represents a durable pre-write record.
+type ExecutionIntent struct {
+	IntentID     string     `json:"intent_id"`
+	CreatedAt    time.Time  `json:"created_at"`
+	Principal    string     `json:"principal"`
+	Tool         string     `json:"tool"`
+	Action       string     `json:"action"`
+	Resource     string     `json:"resource"`
+	Status       string     `json:"status"` // PENDING, COMPLETED, FAILED, INDETERMINATE
+	ReconciledAt *time.Time `json:"reconciled_at,omitempty"`
+	ErrorReason  string     `json:"error_reason,omitempty"`
 }
 
 // Store is the SQLite-backed audit persistence layer.
@@ -68,28 +88,48 @@ type Store struct {
 	subscribers map[chan<- *Event]struct{}
 	subMu       sync.RWMutex
 	lastHash    string
+	pending     []*Event // guarded by mu, published only after transaction commit
 }
 
 // Open opens or creates the SQLite audit database at the given path.
 func Open(dbPath string) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath+"?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on")
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("telemetry: open db: %w", err)
 	}
 	if err := db.Ping(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("telemetry: ping db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("telemetry: durability configuration: %w", err)
 	}
 	s := &Store{
 		db:          db,
 		subscribers: make(map[chan<- *Event]struct{}),
 	}
 	if err := s.migrate(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("telemetry: migrate: %w", err)
 	}
-	// Load the last hash for chain continuity.
 	if err := s.loadLastHash(); err != nil {
+		db.Close()
 		return nil, err
 	}
+	// Reconcile any orphaned intents from an earlier unexpected shutdown.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if ok, err := s.VerifyIntegrity(ctx); err != nil || !ok {
+		db.Close()
+		return nil, fmt.Errorf("telemetry: startup integrity verification failed: %v", err)
+	}
+	if _, err := s.ReconcilePendingIntents(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+
 	return s, nil
 }
 
@@ -121,7 +161,48 @@ func (s *Store) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_principal ON audit_events(principal);
 	CREATE INDEX IF NOT EXISTS idx_event_type ON audit_events(event_type);
 	CREATE INDEX IF NOT EXISTS idx_decision ON audit_events(decision);
+
+	CREATE TABLE IF NOT EXISTS execution_intents (
+		intent_id        TEXT PRIMARY KEY,
+		created_at       TEXT NOT NULL,
+		principal        TEXT NOT NULL,
+		tool             TEXT NOT NULL,
+		action           TEXT NOT NULL,
+		resource         TEXT NOT NULL,
+		status           TEXT NOT NULL,
+		reconciled_at    TEXT,
+		error_reason     TEXT
+	);
+	CREATE INDEX IF NOT EXISTS idx_intent_status ON execution_intents(status);
 	`)
+	if err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`PRAGMA table_info(audit_events)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def interface{}
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "hash_version" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !found {
+		_, err = s.db.Exec(`ALTER TABLE audit_events ADD COLUMN hash_version INTEGER NOT NULL DEFAULT 1`)
+	}
 	return err
 }
 
@@ -141,51 +222,174 @@ func (s *Store) loadLastHash() error {
 
 // Record persists a redacted audit event and broadcasts it to live subscribers.
 func (s *Store) Record(ctx context.Context, ev *Event) error {
+	if ev == nil {
+		return fmt.Errorf("telemetry: nil event")
+	}
+	copyEvent := *ev
+	return s.transaction(ctx, func(tx *sql.Tx) error { return s.appendEvent(ctx, tx, &copyEvent) })
+}
+
+func (s *Store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	s.pending = nil
+	defer func() { s.pending = nil }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	for _, ev := range s.pending {
+		for ch := range s.subscribers {
+			copyEvent := *ev
+			select {
+			case ch <- &copyEvent:
+			default:
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) appendEvent(ctx context.Context, tx *sql.Tx, ev *Event) error {
+	var previous string
+	err := tx.QueryRowContext(ctx, `SELECT event_hash FROM audit_events ORDER BY id DESC LIMIT 1`).Scan(&previous)
+	if err == sql.ErrNoRows {
+		previous = hex.EncodeToString(sha256.New().Sum(nil))
+	} else if err != nil {
+		return err
+	}
 
 	ev.Timestamp = time.Now().UTC()
-	ev.PrevHash = s.lastHash
+	ev.PrevHash = previous
+	ev.HashVersion = 2
 
-	// Compute event hash over canonical fields.
-	canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s",
-		ev.Timestamp.Format(time.RFC3339Nano),
-		ev.EventType, ev.Principal, ev.ContextID,
-		ev.Tool, ev.Action, ev.Resource, ev.Provider,
-		ev.DecisionCode, ev.Allowed, ev.PrevHash)
-	sum := sha256.Sum256([]byte(canonical))
+	sum := sha256.Sum256(canonicalEvent(ev))
 	ev.EventHash = hex.EncodeToString(sum[:])
 
-	_, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 	INSERT INTO audit_events (
 		timestamp, event_type, principal, context_id, tool, action, resource,
 		provider, decision, decision_code, redacted_reason, provenance_ref,
 		approval_ref, policy_version, execution_mode, latency_ms, allowed,
-		prev_hash, event_hash
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		prev_hash, event_hash, hash_version
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ev.Timestamp.Format(time.RFC3339Nano),
 		string(ev.EventType), ev.Principal, ev.ContextID,
 		ev.Tool, ev.Action, ev.Resource, ev.Provider,
 		ev.Decision, ev.DecisionCode, ev.RedactedReason,
 		ev.ProvenanceRef, ev.ApprovalRef, ev.PolicyVersion,
 		ev.ExecutionMode, ev.LatencyMs, boolToInt(ev.Allowed),
-		ev.PrevHash, ev.EventHash,
+		ev.PrevHash, ev.EventHash, ev.HashVersion,
 	)
 	if err != nil {
 		return fmt.Errorf("telemetry: insert event: %w", err)
 	}
-	s.lastHash = ev.EventHash
-
-	// Broadcast to live SSE subscribers.
-	s.subMu.RLock()
-	for ch := range s.subscribers {
-		select {
-		case ch <- ev:
-		default: // non-blocking — slow subscribers are dropped
-		}
+	ev.ID, err = res.LastInsertId()
+	if err != nil {
+		return err
 	}
-	s.subMu.RUnlock()
+	s.pending = append(s.pending, ev)
 	return nil
+}
+
+func canonicalEvent(ev *Event) []byte {
+	c := *ev
+	c.ID = 0
+	c.EventHash = ""
+	b, _ := json.Marshal(c)
+	return b
+}
+
+// RecordIntent persists a durable pre-write intent record before provider execution.
+func (s *Store) RecordIntent(ctx context.Context, intentID, principal, tool, action, resource string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		_, err := tx.ExecContext(ctx, `
+	INSERT INTO execution_intents (intent_id, created_at, principal, tool, action, resource, status)
+	VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`,
+			intentID, now, principal, tool, action, resource)
+		if err != nil {
+			return fmt.Errorf("telemetry: record intent: %w", err)
+		}
+
+		return s.appendEvent(ctx, tx, &Event{
+			EventType:      EventExecutionIntent,
+			Principal:      principal,
+			Tool:           tool,
+			Action:         action,
+			Resource:       resource,
+			DecisionCode:   "INTENT_RECORDED",
+			RedactedReason: fmt.Sprintf("Pre-execution intent %s recorded durably.", intentID),
+			Allowed:        true,
+		})
+	})
+}
+
+// ReconcileOutcome updates an execution intent with its final outcome.
+func (s *Store) ReconcileOutcome(ctx context.Context, intentID, status, errReason string) error {
+	if status != "COMPLETED" && status != "FAILED" && status != "INDETERMINATE" {
+		return fmt.Errorf("telemetry: invalid outcome")
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		res, err := tx.ExecContext(ctx, `
+	UPDATE execution_intents SET status = ?, reconciled_at = ?, error_reason = ?
+	WHERE intent_id = ? AND status = 'PENDING'`, status, now, errReason, intentID)
+		if err != nil {
+			return fmt.Errorf("telemetry: reconcile intent: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("telemetry: missing or already completed intent")
+		}
+
+		return s.appendEvent(ctx, tx, &Event{
+			EventType:      EventExecutionOutcome,
+			Principal:      "system",
+			DecisionCode:   status,
+			RedactedReason: fmt.Sprintf("Intent %s outcome reconciled: %s (%s)", intentID, status, errReason),
+			Allowed:        status == "COMPLETED",
+		})
+	})
+}
+
+// ReconcilePendingIntents identifies operations interrupted by crash/restart
+// and marks them INDETERMINATE, returning the count of reconciled operations.
+func (s *Store) ReconcilePendingIntents(ctx context.Context) (int, error) {
+	affected := int64(0)
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		res, err := tx.ExecContext(ctx, `
+	UPDATE execution_intents
+	SET status = 'INDETERMINATE', reconciled_at = ?, error_reason = 'Interrupted by process termination; crash recovered'
+	WHERE status = 'PENDING'`, now)
+		if err != nil {
+			return err
+		}
+		affected, err = res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected > 0 {
+			return s.appendEvent(ctx, tx, &Event{
+				EventType:      EventCrashRecovery,
+				Principal:      "system",
+				DecisionCode:   "CRASH_RECONCILED",
+				RedactedReason: fmt.Sprintf("%d pending execution intents reconciled after crash/restart.", affected),
+				Allowed:        false,
+			})
+		}
+		return nil
+	})
+	return int(affected), err
 }
 
 // Query returns audit events matching optional filters.
@@ -195,7 +399,7 @@ func (s *Store) Query(ctx context.Context, limit int, offset int, eventType, pri
 	}
 	query := `SELECT id, timestamp, event_type, principal, context_id, tool, action, resource,
 		provider, decision, decision_code, redacted_reason, provenance_ref, approval_ref,
-		policy_version, execution_mode, latency_ms, allowed, prev_hash, event_hash
+		policy_version, execution_mode, latency_ms, allowed, prev_hash, event_hash, hash_version
 		FROM audit_events WHERE 1=1`
 	var args []interface{}
 	if eventType != "" {
@@ -223,7 +427,7 @@ func (s *Store) Query(ctx context.Context, limit int, offset int, eventType, pri
 			&ev.Tool, &ev.Action, &ev.Resource, &ev.Provider, &ev.Decision,
 			&ev.DecisionCode, &ev.RedactedReason, &ev.ProvenanceRef, &ev.ApprovalRef,
 			&ev.PolicyVersion, &ev.ExecutionMode, &ev.LatencyMs, &allowed,
-			&ev.PrevHash, &ev.EventHash)
+			&ev.PrevHash, &ev.EventHash, &ev.HashVersion)
 		if err != nil {
 			return nil, fmt.Errorf("telemetry: scan row: %w", err)
 		}
@@ -236,31 +440,46 @@ func (s *Store) Query(ctx context.Context, limit int, offset int, eventType, pri
 
 // VerifyIntegrity checks that the hash chain is unbroken from genesis.
 func (s *Store) VerifyIntegrity(ctx context.Context) (bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT event_type, principal, context_id, tool, action, resource, provider, decision_code, allowed, timestamp, prev_hash, event_hash FROM audit_events ORDER BY id ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, timestamp, event_type, principal, context_id, tool, action, resource,
+	provider, decision, decision_code, redacted_reason, provenance_ref, approval_ref,
+	policy_version, execution_mode, latency_ms, allowed, prev_hash, event_hash, hash_version FROM audit_events ORDER BY id ASC`)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	prevHash := hex.EncodeToString(sha256.New().Sum(nil)) // genesis
 	for rows.Next() {
-		var (
-			eventType, principal, contextID, tool, action, resource, provider, decisionCode, tsStr, ph, eh string
-			allowed int
-		)
-		if err := rows.Scan(&eventType, &principal, &contextID, &tool, &action, &resource, &provider, &decisionCode, &allowed, &tsStr, &ph, &eh); err != nil {
+		var tsStr string
+		var allowed int
+		ev := &Event{}
+		if err := rows.Scan(&ev.ID, &tsStr, &ev.EventType, &ev.Principal, &ev.ContextID, &ev.Tool, &ev.Action, &ev.Resource,
+			&ev.Provider, &ev.Decision, &ev.DecisionCode, &ev.RedactedReason, &ev.ProvenanceRef, &ev.ApprovalRef,
+			&ev.PolicyVersion, &ev.ExecutionMode, &ev.LatencyMs, &allowed, &ev.PrevHash, &ev.EventHash, &ev.HashVersion); err != nil {
 			return false, err
 		}
-		if ph != prevHash {
-			return false, fmt.Errorf("chain break: expected prev_hash %q got %q", prevHash, ph)
+		var parseErr error
+		ev.Timestamp, parseErr = time.Parse(time.RFC3339Nano, tsStr)
+		if parseErr != nil || (allowed != 0 && allowed != 1) {
+			return false, fmt.Errorf("telemetry: invalid event encoding")
 		}
-		canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%t|%s",
-			tsStr, eventType, principal, contextID, tool, action, resource, decisionCode, allowed == 1, ph)
-		sum := sha256.Sum256([]byte(canonical))
+		ev.Allowed = allowed == 1
+		if ev.PrevHash != prevHash {
+			return false, fmt.Errorf("telemetry: audit chain break")
+		}
+		canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%s|%t|%s",
+			tsStr, ev.EventType, ev.Principal, ev.ContextID, ev.Tool, ev.Action, ev.Resource, ev.Provider, ev.DecisionCode, ev.Allowed, ev.PrevHash)
+		data := []byte(canonical)
+		if ev.HashVersion == 2 {
+			data = canonicalEvent(ev)
+		} else if ev.HashVersion != 1 {
+			return false, fmt.Errorf("telemetry: unsupported audit hash version")
+		}
+		sum := sha256.Sum256(data)
 		expected := hex.EncodeToString(sum[:])
-		if eh != expected {
-			return false, fmt.Errorf("hash mismatch: computed %q stored %q", expected, eh)
+		if ev.EventHash != expected {
+			return false, fmt.Errorf("telemetry: audit hash mismatch")
 		}
-		prevHash = eh
+		prevHash = ev.EventHash
 	}
 	return true, rows.Err()
 }
@@ -282,7 +501,7 @@ func (s *Store) Unsubscribe(ch chan<- *Event) {
 // Close closes the underlying database connection.
 func (s *Store) Close() error { return s.db.Close() }
 
-// MarshalJSON marshals an event (helper for SSE streaming).
+// MarshalSSE marshals an event for SSE live transmission.
 func (e *Event) MarshalSSE() ([]byte, error) {
 	return json.Marshal(e)
 }

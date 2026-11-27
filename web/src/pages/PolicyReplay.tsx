@@ -1,30 +1,19 @@
 import React, { useState } from 'react';
 import { RotateCcw, Play } from 'lucide-react';
-import { SecurityEvent } from '../types';
+import { api, ReplayReport } from '../services/api';
 
-interface PolicyReplayProps {
-  events: SecurityEvent[];
-}
-
-export const PolicyReplay: React.FC<PolicyReplayProps> = ({ events }) => {
+export const PolicyReplay: React.FC = () => {
   const [proposedYaml, setProposedYaml] = useState('');
   const [replaying, setReplaying] = useState(false);
-  const [replaySummary, setReplaySummary] = useState<{
-    unchanged: number;
-    nowAllowed: number;
-    nowDenied: number;
-  } | null>(null);
+  const [replaySummary, setReplaySummary] = useState<ReplayReport | null>(null);
+  const [error, setError] = useState('');
 
-  const handleSimulate = () => {
+  const handleSimulate = async () => {
     setReplaying(true);
-    setTimeout(() => {
-      setReplaySummary({
-        unchanged: events.length,
-        nowAllowed: 0,
-        nowDenied: 0,
-      });
-      setReplaying(false);
-    }, 400);
+    setError(''); setReplaySummary(null);
+    try { setReplaySummary(await api.replayPolicy(proposedYaml)); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Replay failed'); }
+    finally { setReplaying(false); }
   };
 
   return (
@@ -54,7 +43,7 @@ export const PolicyReplay: React.FC<PolicyReplayProps> = ({ events }) => {
           />
           <button
             onClick={handleSimulate}
-            disabled={replaying}
+            disabled={replaying || !proposedYaml.trim()}
             className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white px-4 py-2 rounded text-xs font-medium"
           >
             <Play className="w-3.5 h-3.5" />
@@ -67,11 +56,12 @@ export const PolicyReplay: React.FC<PolicyReplayProps> = ({ events }) => {
             Replay Outcome Matrix
           </div>
 
+          {error && <p role="alert" className="text-red-400">{error}</p>}
           {replaySummary ? (
             <div className="space-y-3">
               <div className="bg-charcoal-900 p-3 rounded border border-charcoal-700 flex justify-between items-center">
                 <span className="text-slate-400">Historical Decisions Evaluated:</span>
-                <span className="text-slate-100 font-bold">{events.length}</span>
+                <span className="text-slate-100 font-bold">{replaySummary.total_events}</span>
               </div>
               <div className="bg-charcoal-900 p-3 rounded border border-charcoal-700 flex justify-between items-center text-emerald-400">
                 <span>Unchanged Decisions:</span>
@@ -79,12 +69,14 @@ export const PolicyReplay: React.FC<PolicyReplayProps> = ({ events }) => {
               </div>
               <div className="bg-charcoal-900 p-3 rounded border border-charcoal-700 flex justify-between items-center text-amber-400">
                 <span>Previously Denied → Now Allowed:</span>
-                <span className="font-bold">{replaySummary.nowAllowed}</span>
+                <span className="font-bold">{replaySummary.denied_to_allowed}</span>
               </div>
               <div className="bg-charcoal-900 p-3 rounded border border-charcoal-700 flex justify-between items-center text-red-400">
                 <span>Previously Allowed → Now Denied:</span>
-                <span className="font-bold">{replaySummary.nowDenied}</span>
+                <span className="font-bold">{replaySummary.allowed_to_denied}</span>
               </div>
+              <div className="text-slate-400">Indeterminate: {replaySummary.indeterminate}</div>
+              <p className="text-slate-500">Capability comparison only. Missing flow, approval, rate, or historical-time evidence remains indeterminate.</p>
             </div>
           ) : (
             <div className="h-48 flex items-center justify-center text-slate-500 text-xs">

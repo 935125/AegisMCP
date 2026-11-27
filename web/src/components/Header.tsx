@@ -39,7 +39,7 @@ export const Header: React.FC<HeaderProps> = ({ status, onRefresh }) => {
         {status && !status.enforce_ready && (
           <div className="hidden md:flex items-center gap-1.5 text-xs text-amber-300 bg-amber-950/40 border border-amber-800/60 px-2 py-0.5 rounded">
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>Enforce Mode Isolation Unavailable (Docker Missing — Fail-Closed)</span>
+            <span>Enforce isolation unverified — activation refused</span>
           </div>
         )}
       </div>

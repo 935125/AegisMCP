@@ -7,11 +7,12 @@ import {
   ProvenanceObject,
 } from '../types';
 
-let cachedToken: string = localStorage.getItem('aegis_mgmt_token') || '';
+// Administrative material stays in memory and is cleared on reload.
+localStorage.removeItem('aegis_mgmt_token');
+let cachedToken = '';
 
 export function setManagementToken(token: string) {
   cachedToken = token;
-  localStorage.setItem('aegis_mgmt_token', token);
 }
 
 export function getManagementToken(): string {
@@ -47,6 +48,9 @@ export const api = {
     return fetchWithAuth<{ events: SecurityEvent[]; count: number }>(`/api/v1/events${query}`);
   },
   getPolicies: () => fetchWithAuth<PolicyData>('/api/v1/policies'),
+  replayPolicy: (yaml: string) => fetchWithAuth<ReplayReport>('/api/v1/replay', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ yaml }),
+  }),
   validatePolicy: (yamlStr: string) =>
     fetchWithAuth<{ valid: boolean; error?: string }>('/api/v1/policies/validate', {
       method: 'POST',
@@ -67,3 +71,13 @@ export const api = {
   getVaultMetadata: () =>
     fetchWithAuth<{ credentials: CredentialMetadata[]; count: number; note: string }>('/api/v1/vault'),
 };
+
+export interface ReplayReport {
+  total_events: number;
+  unchanged: number;
+  denied_to_allowed: number;
+  allowed_to_denied: number;
+  indeterminate: number;
+  proposed_version: number;
+  diffs: Array<{ event_id: number; classification: string; proposed_code: string }>;
+}

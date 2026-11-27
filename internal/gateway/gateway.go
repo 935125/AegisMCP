@@ -5,25 +5,29 @@
 // All diagnostic and structured logs MUST write to os.Stderr.
 //
 // The security pipeline for each tool call is:
-//   1. Principal & context resolution
-//   2. Tool schema & payload size validation
-//   3. Capability authorization (default-deny)
-//   4. Provenance IFC evaluation
-//   5. Outbound DLP scanning
-//   6. Approval verification (if required)
-//   7. Trusted Execution Broker dispatch
-//   8. Audit event recording
+//  1. Principal & context resolution
+//  2. Tool schema & payload size validation
+//  3. Capability authorization (default-deny)
+//  4. Provenance IFC evaluation
+//  5. Outbound DLP scanning
+//  6. Approval verification (if required)
+//  7. Trusted Execution Broker dispatch
+//  8. Audit event recording
 package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/broker"
@@ -31,24 +35,28 @@ import (
 	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
+	"github.com/intern_ali/aegismcp/internal/providers/mockapi"
+	"github.com/intern_ali/aegismcp/internal/proxy"
 	"github.com/intern_ali/aegismcp/internal/scanner"
 	"github.com/intern_ali/aegismcp/internal/telemetry"
 )
 
 // ---- MCP Protocol Types ----------------------------------------------------
 
-const mcpProtocolVersion = "2024-11-05"
+// Explicitly supported legacy lifecycle revisions. The 2026 stateless lifecycle
+// is not implemented; unsupported clients receive our preferred revision.
+const mcpProtocolVersion = "2025-11-25"
 
 type jsonRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      interface{}     `json:"id"`
+	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 type jsonRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      interface{}     `json:"id,omitempty"`
+	ID      interface{}     `json:"id"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *jsonRPCError   `json:"error,omitempty"`
 }
@@ -84,19 +92,34 @@ type mcpTool struct {
 
 // Gateway is the MCP stdio gateway and security pipeline orchestrator.
 type Gateway struct {
-	cfg        *config.Config
-	resolver   *identity.Resolver
-	policyEng  *policy.Engine
-	provStore  *provenance.Store
-	dlpScanner *scanner.Scanner
+	cfg         *config.Config
+	resolver    *identity.Resolver
+	policyEng   *policy.Engine
+	provStore   *provenance.Store
+	dlpScanner  *scanner.Scanner
 	approvalEng *approval.Engine
-	broker     *broker.Broker
-	audit      *telemetry.Store
-	maxPayload int64
+	broker      *broker.Broker
+	audit       *telemetry.Store
+	proxyMgr    *proxy.Manager
+	connCtx     *identity.AuthorizationContext
+	maxPayload  int64
+	initialized bool
+	ready       bool
+	writeMu     sync.Mutex
+	executionMu *sync.Mutex
+	writeErr    error
+	pendingMu   sync.Mutex
+	pending     map[string]context.CancelFunc
+	requests    sync.WaitGroup
+	slots       chan struct{}
 
 	in  *bufio.Reader
 	out *bufio.Writer
 }
+
+// SetExecutionMutex serializes tool execution across transports sharing one
+// exposure context so a read and a public write cannot race exposure checks.
+func (g *Gateway) SetExecutionMutex(mu *sync.Mutex) { g.executionMu = mu }
 
 // New creates a new Gateway from its dependencies.
 func New(
@@ -108,6 +131,7 @@ func New(
 	appr *approval.Engine,
 	brk *broker.Broker,
 	audit *telemetry.Store,
+	proxyMgr *proxy.Manager,
 ) *Gateway {
 	max := cfg.MaxPayloadBytes
 	if max <= 0 {
@@ -122,15 +146,41 @@ func New(
 		approvalEng: appr,
 		broker:      brk,
 		audit:       audit,
+		proxyMgr:    proxyMgr,
 		maxPayload:  max,
+		executionMu: &sync.Mutex{},
+		pending:     make(map[string]context.CancelFunc),
+		slots:       make(chan struct{}, 16),
 		in:          bufio.NewReader(os.Stdin),
 		out:         bufio.NewWriter(os.Stdout),
 	}
 }
 
 // Run is the main MCP stdio event loop.
-func (g *Gateway) Run(ctx context.Context) error {
+func (g *Gateway) Run(ctx context.Context) (retErr error) {
+	if g.connCtx == nil {
+		g.connCtx = g.resolver.CreateConnectionContext("developer", "Developer (transport bound)")
+	}
 	logf("AegisMCP gateway started (mode=%s)", g.cfg.Mode)
+	defer func() {
+		g.pendingMu.Lock()
+		for _, cancel := range g.pending {
+			cancel()
+		}
+		g.pendingMu.Unlock()
+		g.requests.Wait()
+		if retErr == nil {
+			retErr = g.outputError()
+		}
+	}()
+	// Scanner bounds allocation while reading, rather than checking only after
+	// an attacker-controlled unterminated line has been fully allocated.
+	input := bufio.NewScanner(g.in)
+	bufferSize := 4096
+	if int64(bufferSize) > g.maxPayload+1 {
+		bufferSize = int(g.maxPayload) + 1
+	}
+	input.Buffer(make([]byte, bufferSize), int(g.maxPayload)+1)
 	for {
 		select {
 		case <-ctx.Done():
@@ -138,23 +188,21 @@ func (g *Gateway) Run(ctx context.Context) error {
 		default:
 		}
 
-		line, err := g.in.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				logf("stdin closed, shutting down")
-				return nil
+		if !input.Scan() {
+			if err := input.Err(); err != nil {
+				return fmt.Errorf("gateway: bounded frame read: %w", err)
 			}
-			return fmt.Errorf("gateway: read: %w", err)
+			return g.outputError()
 		}
-		line = strings.TrimSpace(line)
+		line := strings.TrimSpace(input.Text())
 		if line == "" {
 			continue
 		}
 
 		// Enforce message size limit.
-		if int64(len(line)) > g.maxPayload {
+		if int64(len(line)) > g.maxPayload || !utf8.ValidString(line) {
 			g.writeError(nil, errInvalidRequest, fmt.Sprintf("message size %d exceeds limit %d", len(line), g.maxPayload))
-			continue
+			return fmt.Errorf("gateway: invalid or oversized frame")
 		}
 
 		var req jsonRPCRequest
@@ -163,17 +211,62 @@ func (g *Gateway) Run(ctx context.Context) error {
 			continue
 		}
 
-		if req.JSONRPC != "2.0" {
+		if !validRequestID(req.ID) {
+			g.writeError(nil, errInvalidRequest, "invalid JSON-RPC request identifier")
+			continue
+		}
+		if req.JSONRPC != "2.0" || req.Method == "" {
 			g.writeError(req.ID, errInvalidRequest, "only JSON-RPC 2.0 is supported")
 			continue
 		}
 
 		g.dispatch(ctx, &req)
+		if err := g.outputError(); err != nil {
+			return err
+		}
 	}
+}
+
+// Serve uses a transport owned by the persistent service. The caller, never
+// the MCP peer, supplies the trusted authorization context. A Gateway instance
+// serves one connection; shared authorization state belongs to the daemon.
+func (g *Gateway) Serve(ctx context.Context, input io.Reader, output io.Writer, authCtx *identity.AuthorizationContext) error {
+	if input == nil || output == nil || authCtx == nil || authCtx.Principal == nil || authCtx.ID == "" || authCtx.IsExpired() {
+		return fmt.Errorf("gateway: invalid trusted transport context")
+	}
+	g.connCtx = authCtx
+	g.in = bufio.NewReader(input)
+	g.out = bufio.NewWriter(output)
+	return g.Run(ctx)
 }
 
 // dispatch routes an incoming request to the appropriate handler.
 func (g *Gateway) dispatch(ctx context.Context, req *jsonRPCRequest) {
+	if len(req.ID) == 0 {
+		// Notifications never receive JSON-RPC responses and must never execute
+		// a tool. An agent cannot hide side effects in tools/call notifications.
+		if req.Method == "notifications/initialized" && g.initialized {
+			g.ready = true
+		}
+		if req.Method == "notifications/cancelled" {
+			var params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(req.Params, &params) == nil && len(params.RequestID) > 0 && validRequestID(params.RequestID) {
+				g.pendingMu.Lock()
+				cancel := g.pending[requestKey(params.RequestID)]
+				g.pendingMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}
+		return
+	}
+	if req.Method != "initialize" && req.Method != "ping" && !g.ready {
+		g.writeError(req.ID, errInvalidRequest, "MCP initialization is incomplete")
+		return
+	}
 	switch req.Method {
 	case "initialize":
 		g.handleInitialize(req)
@@ -181,11 +274,33 @@ func (g *Gateway) dispatch(ctx context.Context, req *jsonRPCRequest) {
 		// No response — this is a notification.
 		logf("client initialized")
 	case "ping":
-		g.writeResult(req.ID, map[string]string{"status": "ok"})
+		g.writeResult(req.ID, map[string]interface{}{})
 	case "tools/list":
 		g.handleToolsList(req)
 	case "tools/call":
-		g.handleToolsCall(ctx, req)
+		select {
+		case g.slots <- struct{}{}:
+		default:
+			g.writeError(req.ID, errInvalidRequest, "concurrent request limit exceeded")
+			return
+		}
+		key := requestKey(req.ID)
+		g.pendingMu.Lock()
+		if _, exists := g.pending[key]; exists {
+			g.pendingMu.Unlock()
+			<-g.slots
+			g.writeError(req.ID, errInvalidRequest, "duplicate active request identifier")
+			return
+		}
+		callCtx, cancel := context.WithCancel(ctx)
+		g.pending[key] = cancel
+		g.pendingMu.Unlock()
+		g.requests.Add(1)
+		go func() {
+			defer g.requests.Done()
+			defer func() { cancel(); g.pendingMu.Lock(); delete(g.pending, key); g.pendingMu.Unlock(); <-g.slots }()
+			g.handleToolsCall(callCtx, req)
+		}()
 	default:
 		g.writeError(req.ID, errMethodNotFound, fmt.Sprintf("unknown method %q", req.Method))
 	}
@@ -194,8 +309,30 @@ func (g *Gateway) dispatch(ctx context.Context, req *jsonRPCRequest) {
 // ---- Handlers -------------------------------------------------------------
 
 func (g *Gateway) handleInitialize(req *jsonRPCRequest) {
+	if g.initialized {
+		g.writeError(req.ID, errInvalidRequest, "connection already initialized")
+		return
+	}
+	var params struct {
+		ProtocolVersion string                 `json:"protocolVersion"`
+		Capabilities    map[string]interface{} `json:"capabilities"`
+		ClientInfo      struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"clientInfo"`
+	}
+	if json.Unmarshal(req.Params, &params) != nil || params.ProtocolVersion == "" || params.Capabilities == nil || params.ClientInfo.Name == "" || params.ClientInfo.Version == "" {
+		g.writeError(req.ID, errInvalidParams, "initialize requires protocolVersion, capabilities and clientInfo")
+		return
+	}
+	version := mcpProtocolVersion
+	switch params.ProtocolVersion {
+	case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+		version = params.ProtocolVersion
+	}
+	g.initialized = true
 	result := map[string]interface{}{
-		"protocolVersion": mcpProtocolVersion,
+		"protocolVersion": version,
 		"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
 		"serverInfo": map[string]interface{}{
 			"name":    "AegisMCP",
@@ -203,21 +340,31 @@ func (g *Gateway) handleInitialize(req *jsonRPCRequest) {
 		},
 	}
 	g.writeResult(req.ID, result)
-
-	// Send initialized notification (server→client).
-	notif := jsonRPCNotification{
-		JSONRPC: "2.0",
-		Method:  "notifications/initialized",
-	}
-	g.writeRaw(notif)
 }
 
 func (g *Gateway) handleToolsList(req *jsonRPCRequest) {
 	tools := g.builtinTools()
+	if g.proxyMgr != nil {
+		for _, dt := range g.proxyMgr.ListTools() {
+			tools = append(tools, mcpTool{
+				Name:        dt.Name,
+				Description: dt.Description,
+				InputSchema: dt.InputSchema,
+			})
+		}
+	}
 	g.writeResult(req.ID, map[string]interface{}{"tools": tools})
 }
 
 func (g *Gateway) handleToolsCall(ctx context.Context, req *jsonRPCRequest) {
+	if g.executionMu != nil {
+		g.executionMu.Lock()
+		defer g.executionMu.Unlock()
+	}
+	if ctx.Err() != nil {
+		g.writeToolResult(req.ID, map[string]interface{}{"error": "request cancelled"}, true)
+		return
+	}
 	start := time.Now()
 
 	type callParams struct {
@@ -229,13 +376,44 @@ func (g *Gateway) handleToolsCall(ctx context.Context, req *jsonRPCRequest) {
 		g.writeError(req.ID, errInvalidParams, "invalid tools/call params")
 		return
 	}
-
-	// Resolve authorization context (session ID from tool arguments or generated).
-	sessionID := extractSessionID(p.Arguments)
-	authCtx, err := g.resolver.Resolve(sessionID)
-	if err != nil {
-		g.writeError(req.ID, errInvalidRequest, "identity resolution failed")
+	if p.Name == "" {
+		g.writeError(req.ID, errInvalidParams, "tool name is required")
 		return
+	}
+	if len(p.Arguments) == 0 {
+		p.Arguments = json.RawMessage(`{}`)
+	}
+	canon, err := approval.CanonicalArgs(p.Arguments)
+	if err != nil {
+		g.writeError(req.ID, errInvalidParams, "arguments must be valid canonicalizable JSON")
+		return
+	}
+	p.Arguments = json.RawMessage(canon)
+	found := false
+	for _, tool := range g.builtinTools() {
+		if tool.Name == p.Name {
+			found = true
+			if err := proxy.ValidateArguments(tool.InputSchema, p.Arguments); err != nil {
+				g.writeError(req.ID, errInvalidParams, "arguments do not match tool schema")
+				return
+			}
+			break
+		}
+	}
+	if !found && !strings.Contains(p.Name, "__") {
+		g.writeError(req.ID, errInvalidParams, "unknown tool")
+		return
+	}
+
+	// Bind to transport connection's immutable authorization context.
+	// Callers cannot reset taint state by passing arbitrary session IDs.
+	authCtx := g.connCtx
+	if authCtx == nil || authCtx.Principal == nil || authCtx.IsExpired() {
+		g.writeError(req.ID, errInvalidRequest, "trusted context unavailable or expired")
+		return
+	}
+	if reqSessionID := extractSessionID(p.Arguments); reqSessionID != "" && reqSessionID != "default-session" && reqSessionID != authCtx.ID {
+		logf("SECURITY ADVISORY: caller session_id ignored; context is transport bound")
 	}
 	ctx = identity.WithAuthContext(ctx, authCtx)
 
@@ -255,13 +433,13 @@ func (g *Gateway) handleToolsCall(ctx context.Context, req *jsonRPCRequest) {
 		}
 	}
 
-	// Route to built-in tool handler.
+	// Route to built-in or downstream tool handler.
 	result, execErr := g.callTool(ctx, authCtx, p.Name, p.Arguments, start)
 	if execErr != nil {
-		g.writeError(req.ID, errInternalError, execErr.Error())
+		g.writeToolResult(req.ID, map[string]interface{}{"error": execErr.Error()}, true)
 		return
 	}
-	g.writeResult(req.ID, result)
+	g.writeToolResult(req.ID, result, false)
 }
 
 // callTool routes a validated tool call through the security pipeline.
@@ -272,6 +450,46 @@ func (g *Gateway) callTool(
 	args json.RawMessage,
 	start time.Time,
 ) (map[string]interface{}, error) {
+	// 1. Check for namespaced downstream tool (<worker>__<tool>)
+	if strings.Contains(toolName, "__") {
+		parts := strings.SplitN(toolName, "__", 2)
+		workerName := parts[0]
+		targetTool := parts[1]
+
+		decReq := &policy.Request{
+			Principal: authCtx.Principal.ID,
+			ContextID: authCtx.ID,
+			Tool:      toolName,
+			Provider:  workerName,
+			Action:    targetTool,
+			Resource:  workerName + "/*",
+		}
+		dec := g.policyEng.Preview(decReq)
+		if err := g.recordDecision(ctx, authCtx, toolName, targetTool, workerName+"/*", dec, start); err != nil {
+			return nil, err
+		}
+		if !dec.Allowed {
+			return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
+		}
+
+		if g.proxyMgr == nil {
+			return nil, fmt.Errorf("downstream proxy manager not configured")
+		}
+		return g.proxyMgr.Forward(ctx, workerName, targetTool, args, authCtx, dec.PolicyVersion, identity.ClassInternal)
+	}
+
+	// 2. Built-in security tools
+	if toolName != "aegis_read_document" && toolName != "aegis_publish_issue" && toolName != "aegis_transform_document" {
+		actions := map[string]string{"aegis_security_status": "status.read", "aegis_list_capabilities": "capabilities.list", "aegis_explain_block": "explain.block", "aegis_audit_query": "audit.query"}
+		action, ok := actions[toolName]
+		if !ok {
+			return nil, fmt.Errorf("unknown tool")
+		}
+		dec := g.policyEng.Evaluate(&policy.Request{Principal: authCtx.Principal.ID, ContextID: authCtx.ID, Tool: toolName, Provider: "aegis", Action: action, Resource: "*"})
+		if !dec.Allowed {
+			return nil, fmt.Errorf("authorization denied (%s)", dec.Code)
+		}
+	}
 	switch toolName {
 	case "aegis_security_status":
 		return g.toolSecurityStatus(ctx, authCtx)
@@ -279,6 +497,8 @@ func (g *Gateway) callTool(
 		return g.toolListCapabilities(ctx, authCtx)
 	case "aegis_read_document":
 		return g.toolReadDocument(ctx, authCtx, args, start)
+	case "aegis_transform_document":
+		return g.toolTransformDocument(ctx, authCtx, args, start)
 	case "aegis_publish_issue":
 		return g.toolPublishIssue(ctx, authCtx, args, start)
 	case "aegis_explain_block":
@@ -290,22 +510,78 @@ func (g *Gateway) callTool(
 	}
 }
 
+func (g *Gateway) toolTransformDocument(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage, start time.Time) (map[string]interface{}, error) {
+	var input struct {
+		Handles   []string                    `json:"handles"`
+		Operation string                      `json:"operation"`
+		Options   provenance.TransformOptions `json:"options"`
+		ExposeRaw bool                        `json:"expose_raw"`
+	}
+	if json.Unmarshal(args, &input) != nil || len(input.Handles) == 0 || len(input.Handles) > 16 {
+		return nil, fmt.Errorf("invalid managed transformation arguments")
+	}
+	operations := map[string]provenance.TransformationType{"concat": provenance.TransformConcat, "project": provenance.TransformProject, "redact": provenance.TransformRedact, "filter": provenance.TransformFilter, "metadata": provenance.TransformMetadata, "summarize": provenance.TransformSummarize}
+	operation, ok := operations[input.Operation]
+	if !ok {
+		return nil, fmt.Errorf("unsupported managed transformation")
+	}
+	decision := g.policyEng.Evaluate(&policy.Request{Principal: authCtx.Principal.ID, ContextID: authCtx.ID, Tool: "aegis_transform_document", Provider: "mockapi", Action: "document.transform", Resource: "demo/managed-transform"})
+	if !decision.Allowed {
+		return nil, fmt.Errorf("managed transformation authorization denied")
+	}
+	release, err := g.policyEng.HoldVersion(decision.PolicyVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := g.recordDecision(ctx, authCtx, "aegis_transform_document", "document.transform", "demo/managed-transform", decision, start); err != nil {
+		return nil, err
+	}
+	obj, err := g.provStore.ExecuteTransform(input.Handles, operation, authCtx.ID, input.Options, 4*time.Hour, decision.PolicyVersion)
+	if err != nil {
+		return nil, err
+	}
+	response := map[string]interface{}{"handle": obj.ID, "classification": obj.Classification.String(), "provenance": obj}
+	if input.ExposeRaw {
+		content, err := g.provStore.ResolveContent(obj.ID, authCtx.ID)
+		if err != nil {
+			return nil, err
+		}
+		authCtx.ElevateTaint(obj.Classification)
+		response["content"] = string(content)
+	}
+	return response, nil
+}
+
 // ---- Built-in Tools -------------------------------------------------------
 
-func (g *Gateway) toolSecurityStatus(_ context.Context, authCtx *identity.AuthorizationContext) (map[string]interface{}, error) {
+func (g *Gateway) toolSecurityStatus(ctx context.Context, authCtx *identity.AuthorizationContext) (map[string]interface{}, error) {
 	snap := g.policyEng.ActiveSnapshot()
+	status := "degraded"
+	auditReadable := false
+	if g.audit != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, err := g.audit.Query(checkCtx, 1, 0, "", authCtx.Principal.ID)
+		cancel()
+		auditReadable = err == nil
+	}
+	if auditReadable && !authCtx.IsExpired() {
+		status = "operational"
+	}
 	return map[string]interface{}{
-		"status":           "operational",
-		"mode":             string(g.cfg.Mode),
-		"policy_version":   snap.Version,
-		"policy_loaded_at": snap.LoadedAt,
-		"context_id":       authCtx.ID,
-		"principal":        authCtx.Principal.Name,
-		"taint":            authCtx.GetTaintClassification().String(),
-		"docker_available": false, // Phase 7 will set this dynamically
-		"wsl_available":    false,
-		"enforce_ready":    false,
-		"demo":             g.cfg.Demo.Enabled,
+		"status":                status,
+		"audit_read_available":  auditReadable,
+		"mode":                  string(g.cfg.Mode),
+		"policy_version":        snap.Version,
+		"policy_loaded_at":      snap.LoadedAt,
+		"context_id":            authCtx.ID,
+		"principal":             authCtx.Principal.Name,
+		"taint":                 authCtx.GetTaintClassification().String(),
+		"docker_available":      nil, // Host diagnostics are measured by the management service.
+		"wsl_available":         nil,
+		"enforce_ready":         false,
+		"isolation_diagnostics": "Use authenticated management diagnostics; this transport does not measure host isolation.",
+		"demo":                  g.cfg.Demo.Enabled,
 	}, nil
 }
 
@@ -313,6 +589,9 @@ func (g *Gateway) toolListCapabilities(_ context.Context, authCtx *identity.Auth
 	snap := g.policyEng.ActiveSnapshot()
 	caps := make([]map[string]interface{}, 0, len(snap.Caps))
 	for _, c := range snap.Caps {
+		if c.Principal != authCtx.Principal.ID && c.Principal != "*" {
+			continue
+		}
 		caps = append(caps, map[string]interface{}{
 			"id":                c.ID,
 			"principal":         c.Principal,
@@ -344,8 +623,12 @@ func (g *Gateway) toolReadDocument(ctx context.Context, authCtx *identity.Author
 	if a.Resource == "" {
 		return nil, fmt.Errorf("aegis_read_document: 'resource' is required")
 	}
-	if a.Classification == "" {
-		a.Classification = "public"
+	expectedClass, err := mockapi.ResourceClassification(a.Resource)
+	if err != nil {
+		return nil, fmt.Errorf("aegis_read_document: source is not registered")
+	}
+	if a.Classification != "" && a.Classification != expectedClass.String() {
+		return nil, fmt.Errorf("aegis_read_document: caller classification does not match trusted source")
 	}
 
 	// Policy authorization.
@@ -357,15 +640,19 @@ func (g *Gateway) toolReadDocument(ctx context.Context, authCtx *identity.Author
 		Action:    "document.read",
 		Resource:  a.Resource,
 	}
-	dec := g.policyEng.Evaluate(decReq)
-	g.recordDecision(ctx, authCtx, "aegis_read_document", "document.read", a.Resource, dec, start)
+	dec := g.policyEng.Preview(decReq)
+	if err := g.recordDecision(ctx, authCtx, "aegis_read_document", "document.read", a.Resource, dec, start); err != nil {
+		return nil, err
+	}
 
 	if !dec.Allowed {
 		return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
 	}
 
 	// Dispatch via broker.
-	execArgs, _ := json.Marshal(map[string]string{"classification": a.Classification})
+	// Source classification comes from the trusted provider response. A caller
+	// label is only a compatibility assertion and can never lower that label.
+	execArgs := json.RawMessage(`{}`)
 	result, err := g.broker.Execute(ctx, &broker.ExecuteRequest{
 		Principal:       authCtx.Principal.ID,
 		ContextID:       authCtx.ID,
@@ -380,11 +667,23 @@ func (g *Gateway) toolReadDocument(ctx context.Context, authCtx *identity.Author
 		return nil, err
 	}
 
-	// Register provenance object.
-	class, _ := identity.ParseClassification(a.Classification)
-	content := []byte(a.Resource + "|" + a.Classification)
+	var doc struct {
+		Classification string `json:"classification"`
+		Content        string `json:"content"`
+	}
+	if result == nil || !result.Success || json.Unmarshal(result.Data, &doc) != nil {
+		return nil, fmt.Errorf("aegis_read_document: invalid provider response")
+	}
+	class, err := identity.ParseClassification(doc.Classification)
+	if err != nil || class > identity.ClassRestricted || class != expectedClass {
+		return nil, fmt.Errorf("aegis_read_document: source classification unavailable or inconsistent")
+	}
+	if a.Classification != "" && a.Classification != doc.Classification {
+		return nil, fmt.Errorf("aegis_read_document: caller classification does not match trusted source")
+	}
+	content := []byte(doc.Content)
 	obj, err := g.provStore.Register(
-		authCtx.ID, class, "document.read", nil, content,
+		authCtx.ID, class, "mockapi:"+a.Resource, nil, content,
 		4*time.Hour, dec.PolicyVersion,
 	)
 	if err != nil {
@@ -392,34 +691,37 @@ func (g *Gateway) toolReadDocument(ctx context.Context, authCtx *identity.Author
 	}
 
 	// If raw content is exposed to the LLM, elevate context taint.
-	if a.ExposeRaw && class > identity.ClassPublic {
+	if a.ExposeRaw {
 		authCtx.ElevateTaint(class)
 	}
 
-	return map[string]interface{}{
+	response := map[string]interface{}{
 		"handle":         obj.ID,
-		"classification": a.Classification,
+		"classification": class.String(),
 		"resource":       a.Resource,
 		"policy_version": dec.PolicyVersion,
 		"mock":           result.Mock,
-		"content":        string(result.Data),
 		"provenance": map[string]interface{}{
 			"object_id":    obj.ID,
 			"created_at":   obj.CreatedAt,
 			"expires_at":   obj.ExpiresAt,
 			"content_hash": obj.ContentHash,
 		},
-	}, nil
+	}
+	if a.ExposeRaw {
+		response["content"] = doc.Content
+	}
+	return response, nil
 }
 
 type publishArgs struct {
-	Handle        string          `json:"handle"`
-	Destination   string          `json:"destination"`
-	DestClassification string     `json:"destination_classification"`
-	Content       string          `json:"content,omitempty"`
-	Args          json.RawMessage `json:"args,omitempty"`
-	ChallengeID   string          `json:"challenge_id,omitempty"`
-	SessionID     string          `json:"session_id"`
+	Handle             string          `json:"handle"`
+	Destination        string          `json:"destination"`
+	DestClassification string          `json:"destination_classification"`
+	Content            string          `json:"content,omitempty"`
+	Args               json.RawMessage `json:"args,omitempty"`
+	ChallengeID        string          `json:"challenge_id,omitempty"`
+	SessionID          string          `json:"session_id"`
 }
 
 func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage, start time.Time) (map[string]interface{}, error) {
@@ -427,16 +729,64 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("aegis_publish_issue: invalid args: %w", err)
 	}
-	if a.Handle == "" {
-		return nil, fmt.Errorf("aegis_publish_issue: 'handle' is required")
+	if (a.Handle == "") == (a.Content == "") {
+		return nil, fmt.Errorf("aegis_publish_issue: supply exactly one managed handle or unmanaged content")
 	}
 	if a.Destination == "" {
 		return nil, fmt.Errorf("aegis_publish_issue: 'destination' is required")
 	}
-	destClass := "public"
-	if a.DestClassification != "" {
-		destClass = a.DestClassification
+	if a.DestClassification != "" && a.DestClassification != "public" {
+		return nil, fmt.Errorf("aegis_publish_issue: destination classification is fixed by the adapter")
 	}
+	destClass := "public"
+	var handles, hashes []string
+	content := []byte(a.Content)
+	if a.Handle != "" {
+		obj, err := g.provStore.Resolve(a.Handle, authCtx.ID)
+		if err != nil {
+			return nil, err
+		}
+		var resolveErr error
+		content, resolveErr = g.provStore.ResolveContent(a.Handle, authCtx.ID)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		handles = []string{a.Handle}
+		hashes = []string{obj.ContentHash}
+	}
+	if authCtx.GetTaintClassification() > identity.ClassPublic {
+		return nil, fmt.Errorf("information flow denied: context exposed to protected content")
+	}
+	payload := struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}{Title: "AegisMCP synthetic publication", Body: string(content)}
+	if len(a.Args) > 0 {
+		var supplied struct {
+			Title string  `json:"title"`
+			Body  *string `json:"body"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(a.Args))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&supplied) != nil {
+			return nil, fmt.Errorf("aegis_publish_issue: invalid provider arguments")
+		}
+		if supplied.Body != nil && *supplied.Body != string(content) {
+			return nil, fmt.Errorf("aegis_publish_issue: supplied body does not match managed content")
+		}
+		if supplied.Title != "" {
+			payload.Title = supplied.Title
+		}
+	}
+	publishArgs, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	canon, err := approval.CanonicalArgs(publishArgs)
+	if err != nil {
+		return nil, err
+	}
+	publishArgs = json.RawMessage(canon)
 
 	// Policy authorization.
 	decReq := &policy.Request{
@@ -447,10 +797,10 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 		Action:    "issue.create",
 		Resource:  a.Destination,
 	}
-	dec := g.policyEng.Evaluate(decReq)
+	dec := g.policyEng.Preview(decReq)
 
 	// ── Provenance IFC check ──────────────────────────────────────────────
-	if flowErr := g.provStore.EvaluateTransfer(a.Handle, authCtx.ID, destClass); flowErr != nil {
+	if flowErr := g.provStore.EvaluateTransfer(a.Handle, authCtx.ID, destClass); a.Handle != "" && flowErr != nil {
 		// Record flow denial.
 		g.recordDecision(ctx, authCtx, "aegis_publish_issue", "issue.create", a.Destination,
 			policy.Decision{Allowed: false, Code: policy.DecisionDataFlowDenied,
@@ -458,16 +808,17 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 		return nil, fmt.Errorf("information flow denied: %s", flowErr.Error())
 	}
 
-	g.recordDecision(ctx, authCtx, "aegis_publish_issue", "issue.create", a.Destination, dec, start)
+	if err := g.recordDecision(ctx, authCtx, "aegis_publish_issue", "issue.create", a.Destination, dec, start); err != nil {
+		return nil, err
+	}
 	if !dec.Allowed {
-		if dec.RequiresApproval {
+		if dec.RequiresApproval && a.ChallengeID == "" {
 			// Create approval challenge.
-			canon, _ := json.Marshal(map[string]string{"destination": a.Destination, "handle": a.Handle})
 			challenge, err := g.approvalEng.Create(
 				authCtx.Principal.ID, authCtx.ID,
 				"aegis_publish_issue", "mockapi", "issue.create", a.Destination,
-				canon, []string{a.Handle}, nil,
-				dec.PolicyVersion, dec.CapabilityID,
+				publishArgs, handles, hashes,
+				dec.PolicyVersion, dec.CapabilityID, "mockapi-demo",
 			)
 			if err != nil {
 				return nil, fmt.Errorf("aegis_publish_issue: approval creation failed: %w", err)
@@ -479,14 +830,12 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 				"message":      "Human approval required. Submit challenge_id via the management API or CLI.",
 			}, nil
 		}
-		return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
+		if !dec.RequiresApproval {
+			return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
+		}
 	}
 
 	// Dispatch.
-	publishArgs := a.Args
-	if publishArgs == nil {
-		publishArgs = json.RawMessage(`{"title":"AegisMCP Published Issue","body":"Content from managed object."}`)
-	}
 	result, err := g.broker.Execute(ctx, &broker.ExecuteRequest{
 		Principal:       authCtx.Principal.ID,
 		ContextID:       authCtx.ID,
@@ -495,9 +844,9 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 		Action:          "issue.create",
 		Resource:        a.Destination,
 		Args:            publishArgs,
-		ObjectHandles:   []string{a.Handle},
+		ObjectHandles:   handles,
 		ChallengeID:     a.ChallengeID,
-		CredentialAlias: "",
+		CredentialAlias: "mockapi-demo",
 	})
 	if err != nil {
 		return nil, err
@@ -520,13 +869,13 @@ func (g *Gateway) toolExplainBlock(_ context.Context, _ *identity.AuthorizationC
 	_ = json.Unmarshal(args, &a)
 
 	explanations := map[string]string{
-		"DEFAULT_DENY":           "No matching capability rule was found in the active policy. AegisMCP defaults to denying all operations not explicitly permitted.",
-		"DATA_FLOW_DENIED":       "The provenance lineage of the referenced data object shows it has a higher sensitivity classification than the target destination. Exporting confidential data to a public destination is blocked.",
-		"APPROVAL_REQUIRED":      "This operation requires explicit independent human approval via the Management API or `aegis approve` CLI before it can proceed.",
-		"RATE_LIMIT_EXCEEDED":    "The capability's requests-per-minute budget has been exhausted.",
+		"DEFAULT_DENY":            "No matching capability rule was found in the active policy. AegisMCP defaults to denying all operations not explicitly permitted.",
+		"DATA_FLOW_DENIED":        "The provenance lineage of the referenced data object shows it has a higher sensitivity classification than the target destination. Exporting confidential data to a public destination is blocked.",
+		"APPROVAL_REQUIRED":       "This operation requires explicit independent human approval via the Management API or `aegis approve` CLI before it can proceed.",
+		"RATE_LIMIT_EXCEEDED":     "The capability's requests-per-minute budget has been exhausted.",
 		"CREDENTIAL_SCOPE_DENIED": "The credential for this provider does not have the required scope for this operation.",
-		"ISOLATION_UNAVAILABLE":  "Enforce mode (Mode C) requires Docker + Linux container isolation which is not available on this host.",
-		"DLP_BLOCKED":            "The outbound payload contains or is suspected to contain sensitive credential material (registered secret, known token pattern, or high-entropy value).",
+		"ISOLATION_UNAVAILABLE":   "Enforce mode (Mode C) requires Docker + Linux container isolation which is not available on this host.",
+		"DLP_BLOCKED":             "The outbound payload contains or is suspected to contain sensitive credential material (registered secret, known token pattern, or high-entropy value).",
 	}
 	explanation, ok := explanations[a.DecisionCode]
 	if !ok {
@@ -538,7 +887,7 @@ func (g *Gateway) toolExplainBlock(_ context.Context, _ *identity.AuthorizationC
 	}, nil
 }
 
-func (g *Gateway) toolAuditQuery(ctx context.Context, _ *identity.AuthorizationContext, args json.RawMessage) (map[string]interface{}, error) {
+func (g *Gateway) toolAuditQuery(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage) (map[string]interface{}, error) {
 	type queryArgs struct {
 		Limit     int    `json:"limit"`
 		EventType string `json:"event_type"`
@@ -551,7 +900,12 @@ func (g *Gateway) toolAuditQuery(ctx context.Context, _ *identity.AuthorizationC
 	if g.audit == nil {
 		return map[string]interface{}{"events": []interface{}{}, "note": "Audit store not available"}, nil
 	}
-	events, err := g.audit.Query(ctx, a.Limit, 0, a.EventType, a.Principal)
+	// Management reads have a separate trust scope. An agent sees only its own
+	// principal's events; a request argument cannot select another principal.
+	if a.Principal != "" && a.Principal != authCtx.Principal.ID {
+		return nil, fmt.Errorf("audit access denied")
+	}
+	events, err := g.audit.Query(ctx, a.Limit, 0, a.EventType, authCtx.Principal.ID)
 	if err != nil {
 		return nil, fmt.Errorf("aegis_audit_query: %w", err)
 	}
@@ -574,13 +928,18 @@ func (g *Gateway) builtinTools() []mcpTool {
 		},
 		{
 			Name:        "aegis_read_document",
-			Description: "Reads a document resource and returns an opaque provenance handle. expose_raw=true exposes content to the LLM context and elevates the session taint classification.",
+			Description: "Reads an explicitly registered synthetic document and returns an opaque provenance handle. expose_raw=true also returns content and records context exposure. Source classification is trusted provider metadata.",
 			InputSchema: json.RawMessage(`{"type":"object","required":["resource"],"properties":{"resource":{"type":"string"},"classification":{"type":"string","enum":["public","internal","confidential","restricted"]},"expose_raw":{"type":"boolean"},"session_id":{"type":"string"}}}`),
 		},
 		{
 			Name:        "aegis_publish_issue",
 			Description: "Publishes a managed data object to a destination. Enforces provenance IFC — confidential objects cannot be published to public destinations. May require human approval.",
-			InputSchema: json.RawMessage(`{"type":"object","required":["handle","destination"],"properties":{"handle":{"type":"string"},"destination":{"type":"string"},"destination_classification":{"type":"string"},"args":{"type":"object"},"challenge_id":{"type":"string"},"session_id":{"type":"string"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","required":["destination"],"properties":{"handle":{"type":"string"},"content":{"type":"string"},"destination":{"type":"string"},"destination_classification":{"type":"string","enum":["public"]},"args":{"type":"object"},"challenge_id":{"type":"string"},"session_id":{"type":"string"}},"additionalProperties":false}`),
+		},
+		{
+			Name:        "aegis_transform_document",
+			Description: "Performs a trusted managed transformation. Output classification is the join of all parent classifications; redaction does not declassify. Summarization is a deterministic excerpt.",
+			InputSchema: json.RawMessage(`{"type":"object","required":["handles","operation"],"properties":{"handles":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"operation":{"type":"string","enum":["concat","project","redact","filter","metadata","summarize"]},"options":{"type":"object","properties":{"fields":{"type":"array","items":{"type":"string"}},"redact":{"type":"array","items":{"type":"string"}},"filter_field":{"type":"string"},"filter_value":{"type":"string"},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}},"additionalProperties":false},"expose_raw":{"type":"boolean"}},"additionalProperties":false}`),
 		},
 		{
 			Name:        "aegis_explain_block",
@@ -596,8 +955,21 @@ func (g *Gateway) builtinTools() []mcpTool {
 }
 
 func (g *Gateway) writeResult(id interface{}, result interface{}) {
-	data, _ := json.Marshal(result)
+	data, err := json.Marshal(result)
+	if err != nil {
+		g.writeError(id, errInternalError, "result serialization failed")
+		return
+	}
 	g.writeRaw(jsonRPCResponse{JSONRPC: "2.0", ID: id, Result: data})
+}
+
+func (g *Gateway) writeToolResult(id interface{}, result map[string]interface{}, failed bool) {
+	data, err := json.Marshal(result)
+	if err != nil {
+		g.writeError(id, errInternalError, "result serialization failed")
+		return
+	}
+	g.writeResult(id, map[string]interface{}{"content": []map[string]string{{"type": "text", "text": string(data)}}, "structuredContent": result, "isError": failed})
 }
 
 func (g *Gateway) writeError(id interface{}, code int, message string) {
@@ -605,10 +977,45 @@ func (g *Gateway) writeError(id interface{}, code int, message string) {
 }
 
 func (g *Gateway) writeRaw(v interface{}) {
-	data, _ := json.Marshal(v)
-	g.out.Write(data)
-	g.out.WriteByte('\n')
-	g.out.Flush()
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
+	if g.writeErr != nil {
+		return
+	}
+	data, err := json.Marshal(v)
+	if err == nil {
+		_, err = g.out.Write(data)
+	}
+	if err == nil {
+		err = g.out.WriteByte('\n')
+	}
+	if err == nil {
+		err = g.out.Flush()
+	}
+	g.writeErr = err
+}
+
+func (g *Gateway) outputError() error { g.writeMu.Lock(); defer g.writeMu.Unlock(); return g.writeErr }
+
+func requestKey(id json.RawMessage) string {
+	if len(id) > 0 && id[0] == '"' {
+		var key string
+		_ = json.Unmarshal(id, &key)
+		return "s:" + key
+	}
+	return "i:" + string(id)
+}
+
+func validRequestID(id json.RawMessage) bool {
+	if len(id) == 0 {
+		return true
+	}
+	if id[0] == '"' {
+		var text string
+		return json.Unmarshal(id, &text) == nil
+	}
+	_, err := strconv.ParseInt(string(id), 10, 64)
+	return err == nil
 }
 
 func (g *Gateway) recordDecision(
@@ -617,29 +1024,43 @@ func (g *Gateway) recordDecision(
 	tool, action, resource string,
 	dec policy.Decision,
 	start time.Time,
-) {
+) error {
 	if g.audit == nil {
-		return
+		return fmt.Errorf("gateway: durable authorization evidence unavailable")
 	}
 	decision := "DENIED"
 	if dec.Allowed {
 		decision = "ALLOWED"
 	}
-	_ = g.audit.Record(ctx, &telemetry.Event{
+	err := g.audit.Record(ctx, &telemetry.Event{
 		EventType:      telemetry.EventAuthDecision,
 		Principal:      authCtx.Principal.ID,
 		ContextID:      authCtx.ID,
-		Tool:           tool,
-		Action:         action,
-		Resource:       resource,
+		Tool:           g.safeAudit(tool),
+		Action:         g.safeAudit(action),
+		Resource:       g.safeAudit(resource),
 		Decision:       decision,
 		DecisionCode:   string(dec.Code),
-		RedactedReason: dec.RedactedReason,
+		RedactedReason: g.safeAudit(dec.RedactedReason),
 		PolicyVersion:  dec.PolicyVersion,
 		ExecutionMode:  string(g.cfg.Mode),
 		LatencyMs:      time.Since(start).Milliseconds(),
 		Allowed:        dec.Allowed,
 	})
+	if err != nil {
+		return fmt.Errorf("gateway: durable authorization evidence unavailable")
+	}
+	return nil
+}
+
+func (g *Gateway) safeAudit(value string) string {
+	if len(value) > 4096 {
+		return "[REDACTED: metadata exceeds limit]"
+	}
+	if g.dlpScanner == nil || g.dlpScanner.Scan(value).Blocked {
+		return "[REDACTED]"
+	}
+	return value
 }
 
 func (g *Gateway) recordDeny(ctx context.Context, authCtx *identity.AuthorizationContext, tool string, start time.Time, code, reason string) {
@@ -650,10 +1071,10 @@ func (g *Gateway) recordDeny(ctx context.Context, authCtx *identity.Authorizatio
 		EventType:      telemetry.EventAuthDecision,
 		Principal:      authCtx.Principal.ID,
 		ContextID:      authCtx.ID,
-		Tool:           tool,
+		Tool:           g.safeAudit(tool),
 		Decision:       "DENIED",
 		DecisionCode:   code,
-		RedactedReason: reason,
+		RedactedReason: g.safeAudit(reason),
 		ExecutionMode:  string(g.cfg.Mode),
 		LatencyMs:      time.Since(start).Milliseconds(),
 		Allowed:        false,

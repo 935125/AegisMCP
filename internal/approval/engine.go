@@ -3,11 +3,15 @@
 package approval
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"reflect"
 	"sync"
 	"time"
 )
@@ -27,43 +31,46 @@ const (
 
 // Challenge is a request-bound approval challenge.
 type Challenge struct {
-	ID            string    `json:"id"`
-	Nonce         string    `json:"nonce"`
-	BindingDigest string    `json:"binding_digest"` // SHA-256 hex of canonical binding
-	Status        Status    `json:"status"`
-	CreatedAt     time.Time `json:"created_at"`
-	ExpiresAt     time.Time `json:"expires_at"`
+	ID            string     `json:"id"`
+	Nonce         string     `json:"nonce"`
+	BindingDigest string     `json:"binding_digest"` // SHA-256 hex of canonical binding
+	Status        Status     `json:"status"`
+	CreatedAt     time.Time  `json:"created_at"`
+	ExpiresAt     time.Time  `json:"expires_at"`
 	ApprovedAt    *time.Time `json:"approved_at,omitempty"`
 	DeniedAt      *time.Time `json:"denied_at,omitempty"`
 
 	// Displayable fields for the human reviewing the approval.
-	Principal      string `json:"principal"`
-	ContextID      string `json:"context_id"`
-	Tool           string `json:"tool"`
-	Provider       string `json:"provider"`
-	Action         string `json:"action"`
-	Resource       string `json:"resource"`
-	CanonArgs      string `json:"canon_args"`       // canonical JSON of approved arguments
-	ObjectIDs      []string `json:"object_ids"`     // provenance handle references
-	ObjectHashes   []string `json:"object_hashes"`  // content hash references
-	PolicyVersion  int    `json:"policy_version"`
-	CapabilityID   string `json:"capability_id"`
+	Principal       string   `json:"principal"`
+	ContextID       string   `json:"context_id"`
+	Tool            string   `json:"tool"`
+	Provider        string   `json:"provider"`
+	Action          string   `json:"action"`
+	Resource        string   `json:"resource"`
+	CanonArgs       string   `json:"canon_args"`    // canonical JSON of approved arguments
+	ObjectIDs       []string `json:"object_ids"`    // provenance handle references
+	ObjectHashes    []string `json:"object_hashes"` // content hash references
+	PolicyVersion   int      `json:"policy_version"`
+	CapabilityID    string   `json:"capability_id"`
+	CredentialAlias string   `json:"credential_alias,omitempty"`
 }
 
 // BindingInputs is the canonically ordered struct hashed into the challenge digest.
 type BindingInputs struct {
-	Principal     string   `json:"principal"`
-	ContextID     string   `json:"context_id"`
-	Tool          string   `json:"tool"`
-	Provider      string   `json:"provider"`
-	Action        string   `json:"action"`
-	Resource      string   `json:"resource"`
-	CanonArgs     string   `json:"canon_args"`
-	ObjectIDs     []string `json:"object_ids"`
-	ObjectHashes  []string `json:"object_hashes"`
-	PolicyVersion int      `json:"policy_version"`
-	ExpiresAt     string   `json:"expires_at"` // RFC3339
-	Nonce         string   `json:"nonce"`
+	Principal       string   `json:"principal"`
+	ContextID       string   `json:"context_id"`
+	Tool            string   `json:"tool"`
+	Provider        string   `json:"provider"`
+	Action          string   `json:"action"`
+	Resource        string   `json:"resource"`
+	CanonArgs       string   `json:"canon_args"`
+	ObjectIDs       []string `json:"object_ids"`
+	ObjectHashes    []string `json:"object_hashes"`
+	PolicyVersion   int      `json:"policy_version"`
+	ExpiresAt       string   `json:"expires_at"` // RFC3339
+	Nonce           string   `json:"nonce"`
+	CapabilityID    string   `json:"capability_id"`
+	CredentialAlias string   `json:"credential_alias,omitempty"`
 }
 
 // ---- Engine ----------------------------------------------------------------
@@ -93,7 +100,24 @@ func (e *Engine) Create(
 	objectIDs, objectHashes []string,
 	policyVersion int,
 	capabilityID string,
+	credentialAlias ...string,
 ) (*Challenge, error) {
+	canonical, err := CanonicalArgs(canonArgs)
+	if err != nil {
+		return nil, err
+	}
+	if len(objectIDs) != len(objectHashes) {
+		return nil, fmt.Errorf("approval: every managed object requires a content hash")
+	}
+	objectIDs = append([]string(nil), objectIDs...)
+	objectHashes = append([]string(nil), objectHashes...)
+	alias := ""
+	if len(credentialAlias) > 1 {
+		return nil, fmt.Errorf("approval: too many credential aliases")
+	}
+	if len(credentialAlias) == 1 {
+		alias = credentialAlias[0]
+	}
 	// Generate nonce.
 	rawNonce := make([]byte, 16)
 	if _, err := rand.Read(rawNonce); err != nil {
@@ -102,7 +126,7 @@ func (e *Engine) Create(
 	nonce := hex.EncodeToString(rawNonce)
 
 	// Generate challenge ID.
-	rawID := make([]byte, 8)
+	rawID := make([]byte, 16)
 	if _, err := rand.Read(rawID); err != nil {
 		return nil, fmt.Errorf("approval: ID generation failed: %w", err)
 	}
@@ -110,25 +134,22 @@ func (e *Engine) Create(
 
 	expiresAt := time.Now().Add(e.ttl)
 
-	// Normalize canonArgs.
-	if canonArgs == nil {
-		canonArgs = json.RawMessage("{}")
-	}
-
 	// Compute canonical binding digest.
 	inputs := BindingInputs{
-		Principal:     principal,
-		ContextID:     contextID,
-		Tool:          tool,
-		Provider:      provider,
-		Action:        action,
-		Resource:      resource,
-		CanonArgs:     string(canonArgs),
-		ObjectIDs:     objectIDs,
-		ObjectHashes:  objectHashes,
-		PolicyVersion: policyVersion,
-		ExpiresAt:     expiresAt.UTC().Format(time.RFC3339),
-		Nonce:         nonce,
+		Principal:       principal,
+		ContextID:       contextID,
+		Tool:            tool,
+		Provider:        provider,
+		Action:          action,
+		Resource:        resource,
+		CanonArgs:       canonical,
+		ObjectIDs:       objectIDs,
+		ObjectHashes:    objectHashes,
+		PolicyVersion:   policyVersion,
+		ExpiresAt:       expiresAt.UTC().Format(time.RFC3339Nano),
+		Nonce:           nonce,
+		CapabilityID:    capabilityID,
+		CredentialAlias: alias,
 	}
 	bindingData, err := json.Marshal(inputs)
 	if err != nil {
@@ -138,30 +159,42 @@ func (e *Engine) Create(
 	bindingHex := hex.EncodeToString(digest[:])
 
 	c := &Challenge{
-		ID:             challengeID,
-		Nonce:          nonce,
-		BindingDigest:  bindingHex,
-		Status:         StatusPending,
-		CreatedAt:      time.Now(),
-		ExpiresAt:      expiresAt,
-		Principal:      principal,
-		ContextID:      contextID,
-		Tool:           tool,
-		Provider:       provider,
-		Action:         action,
-		Resource:       resource,
-		CanonArgs:      string(canonArgs),
-		ObjectIDs:      objectIDs,
-		ObjectHashes:   objectHashes,
-		PolicyVersion:  policyVersion,
-		CapabilityID:   capabilityID,
+		ID:              challengeID,
+		Nonce:           nonce,
+		BindingDigest:   bindingHex,
+		Status:          StatusPending,
+		CreatedAt:       time.Now(),
+		ExpiresAt:       expiresAt,
+		Principal:       principal,
+		ContextID:       contextID,
+		Tool:            tool,
+		Provider:        provider,
+		Action:          action,
+		Resource:        resource,
+		CanonArgs:       canonical,
+		ObjectIDs:       append([]string(nil), objectIDs...),
+		ObjectHashes:    append([]string(nil), objectHashes...),
+		PolicyVersion:   policyVersion,
+		CapabilityID:    capabilityID,
+		CredentialAlias: alias,
 	}
 
 	e.mu.Lock()
+	if len(e.challenges) >= 10_000 {
+		for id, old := range e.challenges {
+			if time.Now().After(old.ExpiresAt) {
+				delete(e.challenges, id)
+			}
+		}
+		if len(e.challenges) >= 10_000 {
+			e.mu.Unlock()
+			return nil, fmt.Errorf("approval: challenge capacity exceeded")
+		}
+	}
 	e.challenges[challengeID] = c
 	e.mu.Unlock()
 
-	return c, nil
+	return cloneChallenge(c), nil
 }
 
 // Approve marks a challenge as approved. Only the management API calls this.
@@ -189,8 +222,13 @@ func (e *Engine) Deny(challengeID string) error {
 	if !ok {
 		return fmt.Errorf("approval: challenge %q not found", challengeID)
 	}
-	if err := e.validateStatus(c); err != nil {
-		return err
+	if c.Status != StatusApproved {
+		if err := e.validateStatus(c); err != nil {
+			return err
+		}
+	} else if time.Now().After(c.ExpiresAt) {
+		c.Status = StatusExpired
+		return fmt.Errorf("approval: challenge has expired")
 	}
 	now := time.Now()
 	c.Status = StatusDenied
@@ -216,7 +254,151 @@ func (e *Engine) Consume(challengeID string) (*Challenge, error) {
 	}
 	// Atomic one-time consumption.
 	c.Status = StatusConsumed
-	return c, nil
+	return cloneChallenge(c), nil
+}
+
+// ConsumeBound verifies every request-bound field and consumes under one lock.
+// A mismatched request cannot burn or reuse a human's approval.
+func (e *Engine) ConsumeBound(challengeID string, expected BindingInputs) (*Challenge, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, ok := e.challenges[challengeID]
+	if !ok {
+		return nil, fmt.Errorf("approval: challenge not found")
+	}
+	if time.Now().After(c.ExpiresAt) {
+		c.Status = StatusExpired
+		return nil, fmt.Errorf("approval: challenge expired")
+	}
+	if c.Status != StatusApproved {
+		return nil, fmt.Errorf("approval: challenge is not approved")
+	}
+	actual := challengeBinding(c)
+	expected.ExpiresAt = actual.ExpiresAt
+	expected.Nonce = actual.Nonce
+	// Normalize empty slices so nil and an empty JSON array bind identically.
+	if len(expected.ObjectIDs) == 0 {
+		expected.ObjectIDs = nil
+	}
+	if len(expected.ObjectHashes) == 0 {
+		expected.ObjectHashes = nil
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		return nil, fmt.Errorf("approval: request binding mismatch")
+	}
+	encoded, err := json.Marshal(actual)
+	if err != nil {
+		return nil, fmt.Errorf("approval: binding serialization failed")
+	}
+	digest := sha256.Sum256(encoded)
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(digest[:])), []byte(c.BindingDigest)) != 1 {
+		return nil, fmt.Errorf("approval: binding integrity failed")
+	}
+	c.Status = StatusConsumed
+	return cloneChallenge(c), nil
+}
+
+func challengeBinding(c *Challenge) BindingInputs {
+	return BindingInputs{Principal: c.Principal, ContextID: c.ContextID, Tool: c.Tool,
+		Provider: c.Provider, Action: c.Action, Resource: c.Resource, CanonArgs: c.CanonArgs,
+		ObjectIDs: c.ObjectIDs, ObjectHashes: c.ObjectHashes, PolicyVersion: c.PolicyVersion,
+		ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano), Nonce: c.Nonce,
+		CapabilityID: c.CapabilityID, CredentialAlias: c.CredentialAlias}
+}
+
+func cloneChallenge(c *Challenge) *Challenge {
+	copy := *c
+	copy.ObjectIDs = append([]string(nil), c.ObjectIDs...)
+	copy.ObjectHashes = append([]string(nil), c.ObjectHashes...)
+	if c.ApprovedAt != nil {
+		at := *c.ApprovedAt
+		copy.ApprovedAt = &at
+	}
+	if c.DeniedAt != nil {
+		at := *c.DeniedAt
+		copy.DeniedAt = &at
+	}
+	return &copy
+}
+
+// CanonicalArgs bounds and canonicalizes JSON while rejecting duplicate keys.
+// UseNumber preserves integer precision in approved provider arguments.
+func CanonicalArgs(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	if len(raw) > 1<<20 {
+		return "", fmt.Errorf("approval: arguments exceed limit")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	value, err := readValue(dec, 0)
+	if err != nil {
+		return "", fmt.Errorf("approval: invalid arguments: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", fmt.Errorf("approval: trailing JSON data")
+	}
+	if _, ok := value.(map[string]interface{}); !ok {
+		return "", fmt.Errorf("approval: arguments must be an object")
+	}
+	canonical, err := json.Marshal(value)
+	return string(canonical), err
+}
+
+func readValue(dec *json.Decoder, depth int) (interface{}, error) {
+	if depth > 64 {
+		return nil, fmt.Errorf("maximum JSON depth exceeded")
+	}
+	token, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, compound := token.(json.Delim)
+	if !compound {
+		return token, nil
+	}
+	switch delim {
+	case '{':
+		value := make(map[string]interface{})
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			name, ok := key.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid object key")
+			}
+			if _, exists := value[name]; exists {
+				return nil, fmt.Errorf("duplicate object key")
+			}
+			child, err := readValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			value[name] = child
+		}
+		if close, err := dec.Token(); err != nil || close != json.Delim('}') {
+			return nil, fmt.Errorf("invalid object")
+		}
+		return value, nil
+	case '[':
+		value := make([]interface{}, 0)
+		for dec.More() {
+			child, err := readValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			value = append(value, child)
+		}
+		if close, err := dec.Token(); err != nil || close != json.Delim(']') {
+			return nil, fmt.Errorf("invalid array")
+		}
+		return value, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter")
+	}
 }
 
 // Get returns a challenge by ID for display (non-consuming).
@@ -228,10 +410,10 @@ func (e *Engine) Get(challengeID string) (*Challenge, error) {
 		return nil, fmt.Errorf("approval: challenge %q not found", challengeID)
 	}
 	// Update expired status for display.
-	if c.Status == StatusPending && time.Now().After(c.ExpiresAt) {
+	if (c.Status == StatusPending || c.Status == StatusApproved) && time.Now().After(c.ExpiresAt) {
 		c.Status = StatusExpired
 	}
-	return c, nil
+	return cloneChallenge(c), nil
 }
 
 // List returns all challenges (for the approval center UI).
@@ -241,10 +423,10 @@ func (e *Engine) List() []*Challenge {
 	now := time.Now()
 	result := make([]*Challenge, 0, len(e.challenges))
 	for _, c := range e.challenges {
-		if c.Status == StatusPending && now.After(c.ExpiresAt) {
+		if (c.Status == StatusPending || c.Status == StatusApproved) && now.After(c.ExpiresAt) {
 			c.Status = StatusExpired
 		}
-		result = append(result, c)
+		result = append(result, cloneChallenge(c))
 	}
 	return result
 }

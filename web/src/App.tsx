@@ -18,13 +18,16 @@ export const App: React.FC = () => {
   const [status, setStatus] = useState<SecurityStatus | null>(null);
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [approvals, setApprovals] = useState<ApprovalChallenge[]>([]);
+  const [connectionError, setConnectionError] = useState('');
 
   const loadData = async () => {
     try {
       const s = await api.getStatus();
       setStatus(s);
-    } catch {
-      // connecting
+      setConnectionError('');
+    } catch (err) {
+      setStatus(null);
+      setConnectionError(err instanceof Error ? err.message : 'Backend unavailable');
     }
 
     try {
@@ -62,6 +65,8 @@ export const App: React.FC = () => {
         <Header status={status} onRefresh={loadData} />
 
         <main className="flex-1 overflow-y-auto">
+          {connectionError && <div role="alert" className="p-3 bg-red-950 text-red-300 text-xs">{connectionError}</div>}
+          {status?.synthetic_demo && <div className="p-2 bg-amber-950 text-amber-300 text-xs">SYNTHETIC DEMONSTRATION — mock provider operations and test credentials</div>}
           {currentPage === 'overview' && (
             <Overview
               status={status}
@@ -79,7 +84,7 @@ export const App: React.FC = () => {
           )}
           {currentPage === 'vault' && <VaultView />}
           {currentPage === 'workers' && <WorkerManagement status={status} />}
-          {currentPage === 'replay' && <PolicyReplay events={events} />}
+          {currentPage === 'replay' && <PolicyReplay />}
           {currentPage === 'settings' && <Settings status={status} />}
         </main>
       </div>

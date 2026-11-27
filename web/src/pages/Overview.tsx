@@ -17,8 +17,9 @@ export const Overview: React.FC<OverviewProps> = ({
   onSelectEvent,
   onNavigateToApprovals,
 }) => {
-  const allowedEvents = events.filter((e) => e.allowed);
-  const blockedEvents = events.filter((e) => !e.allowed);
+  const decisions = events.filter((e) => e.event_type === 'AUTH_DECISION');
+  const allowedEvents = decisions.filter((e) => e.allowed);
+  const blockedEvents = decisions.filter((e) => !e.allowed);
   const pendingApprovals = approvals.filter((a) => a.status === 'pending');
 
   return (
@@ -27,10 +28,10 @@ export const Overview: React.FC<OverviewProps> = ({
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         <div className="bg-navy-900 border border-charcoal-700 p-4 rounded">
           <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Total Evaluated Calls</span>
+            <span>Recent Authorization Decisions</span>
             <Activity className="w-4 h-4 text-blue-400" />
           </div>
-          <div className="text-2xl font-mono font-bold mt-2 text-slate-100">{events.length}</div>
+          <div className="text-2xl font-mono font-bold mt-2 text-slate-100">{status ? decisions.length : 'Unavailable'}</div>
           <div className="text-[11px] text-slate-400 mt-1 font-mono">Durable Hash-Chained Events</div>
         </div>
 
@@ -74,12 +75,12 @@ export const Overview: React.FC<OverviewProps> = ({
         <div className="space-y-1">
           <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
-            AegisMCP Active Enforcement Boundary
+            {status ? 'AegisMCP Runtime Connected' : 'AegisMCP Runtime Unavailable'}
           </div>
           <div className="text-xs text-slate-400">
-            Policy Version: <span className="font-mono text-blue-300">v{status?.policy_version || 1}</span> |
+            Policy Version: <span className="font-mono text-blue-300">{status ? `v${status.policy_version}` : 'Unavailable'}</span> |
             Live Provenance Objects: <span className="font-mono text-cyan-300">{status?.objects || 0}</span> |
-            Credential Isolation: <span className="font-mono text-emerald-300">Windows DPAPI Active</span>
+            Credential Storage: <span className="font-mono text-emerald-300">{status?.vault_storage || 'Unavailable'}</span>
           </div>
         </div>
         <div className="text-xs font-mono text-slate-400 bg-navy-950 px-3 py-1.5 rounded border border-charcoal-700">
