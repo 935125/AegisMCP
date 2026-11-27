@@ -9,6 +9,7 @@ import { ApprovalCenter } from './pages/ApprovalCenter';
 import { VaultView } from './pages/VaultView';
 import { WorkerManagement } from './pages/WorkerManagement';
 import { PolicyReplay } from './pages/PolicyReplay';
+import { SecurityResearch } from './pages/SecurityResearch';
 import { Settings } from './pages/Settings';
 import { api } from './services/api';
 import { SecurityStatus, SecurityEvent, ApprovalChallenge } from './types';
@@ -85,6 +86,7 @@ export const App: React.FC = () => {
           {currentPage === 'vault' && <VaultView />}
           {currentPage === 'workers' && <WorkerManagement status={status} />}
           {currentPage === 'replay' && <PolicyReplay />}
+          {currentPage === 'research' && <SecurityResearch />}
           {currentPage === 'settings' && <Settings status={status} />}
         </main>
       </div>

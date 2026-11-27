@@ -431,6 +431,39 @@ func (e *Engine) List() []*Challenge {
 	return result
 }
 
+// DenyWithReason marks a challenge as denied with a specific audit reason.
+func (e *Engine) DenyWithReason(challengeID, reason string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, ok := e.challenges[challengeID]
+	if !ok {
+		return fmt.Errorf("approval: challenge %q not found", challengeID)
+	}
+	now := time.Now()
+	c.Status = StatusDenied
+	c.DeniedAt = &now
+	if reason != "" {
+		c.Resource = fmt.Sprintf("%s [DENIED: %s]", c.Resource, reason)
+	}
+	return nil
+}
+
+// IsTimedOut reports if the challenge has expired.
+func (e *Engine) IsTimedOut(challengeID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, ok := e.challenges[challengeID]
+	if !ok {
+		return true
+	}
+	return time.Now().After(c.ExpiresAt)
+}
+
+// History returns a snapshot copy of all approval challenges for audit review.
+func (e *Engine) History() []*Challenge {
+	return e.List()
+}
+
 // validateStatus is an internal helper called under lock.
 func (e *Engine) validateStatus(c *Challenge) error {
 	if time.Now().After(c.ExpiresAt) {

@@ -267,6 +267,30 @@ func (v *Vault) Metadata() []CredentialMetadata {
 	return result
 }
 
+// GetMetadata retrieves metadata for a specific credential alias.
+func (v *Vault) GetMetadata(alias string) (*CredentialMetadata, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	e, ok := v.entries[alias]
+	if !ok {
+		return nil, fmt.Errorf("vault: alias %q not found", alias)
+	}
+	var used *time.Time
+	if e.LastUsedAt != nil {
+		at := *e.LastUsedAt
+		used = &at
+	}
+	return &CredentialMetadata{
+		Alias:          e.Alias,
+		Provider:       e.Provider,
+		Scope:          e.Scope,
+		CreatedAt:      e.CreatedAt,
+		LastUsedAt:     used,
+		RotationStatus: "current",
+		Available:      true,
+	}, nil
+}
+
 // Remove deletes a credential by alias.
 func (v *Vault) Remove(alias string) error {
 	v.mu.Lock()

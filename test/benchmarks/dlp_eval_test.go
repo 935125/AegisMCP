@@ -42,6 +42,17 @@ func buildEvaluationCorpus() []CorpusItem {
 		CorpusItem{"URL Encoded GitHub PAT", "token%3Dghp_abcdefghijklmnopqrstuvwxyz123456789A", true, "Encoded"},
 		CorpusItem{"High-Entropy Synthetic Secret", "Secret: K9x#mP2$vL5!qR8*zW1@yT4^bN7&jU0~cF3%", true, "Entropy"},
 		CorpusItem{"High-Entropy API Hex String", "api_key=4f9a2b8c1d7e3f5a0b9c8d7e6f5a4b3c2d1e0f9a", true, "Entropy"},
+		// Held-out V4 evaluation set:
+		CorpusItem{"Google API Key", "AIzaSyD-abc1234567890_XYZabcdefghijklmnop", true, "Signature"},
+		CorpusItem{"Stripe Restricted Key", "rk_test_51AbcDefGhIjKlMnOpQrStUvWxYz1234567890", true, "Signature"},
+		CorpusItem{"Stripe Test Key", "sk_test_51AbcDefGhIjKlMnOpQrStUvWxYz1234567890", true, "Signature"},
+		CorpusItem{"GitLab Personal Access Token", "glpat-abcdefghijklmnopqrst1234", true, "Signature"},
+		CorpusItem{"SendGrid API Key", "SG.abcdefghijklmnopqrstuv.1234567890abcdefghijklmnopqrstuvwxyz12345", true, "Signature"},
+		CorpusItem{"Postman API Token", "PMAK-1234567890abcdef12345678-abcdef1234567890abcdef1234", true, "Signature"},
+		CorpusItem{"Base64 Encoded AWS Key", base64.StdEncoding.EncodeToString([]byte("AKIAIOSFODNN7EXAMPLE")), true, "Encoded"},
+		CorpusItem{"High-Entropy Password", "AdminPass: T9!xR4#wK8$qL2@pZ6^vM1&yN3*", true, "Entropy"},
+		CorpusItem{"Vaulted Secret with Prefix", fmt.Sprintf("Authorization: Bearer %s", registeredSecret), true, "Registered"},
+		CorpusItem{"High-Entropy Random AlphaNum", "rand_token_val_k9X2mP8vL1qW7zT4bN6jU0cF3y", true, "Entropy"},
 	)
 
 	// --- 2. Benign Targets (Ground Truth: BENIGN) ---
@@ -66,6 +77,17 @@ func buildEvaluationCorpus() []CorpusItem {
 		CorpusItem{"CSS Stylesheet Definition", `.badge { background-color: #10b981; color: #ffffff; padding: 4px; }`, false, "Benign"},
 		CorpusItem{"CSV Data Records", "id,name,department,status\n101,Alice,Engineering,Active\n102,Bob,Security,Active", false, "Benign"},
 		CorpusItem{"IPv4 and IPv6 Addresses", "Addresses: 192.168.1.1, 10.0.0.1, 2001:0db8:85a3:0000:0000:8a2e:0370:7334", false, "Benign"},
+		// Held-out V4 benign evaluation set:
+		CorpusItem{"Python Function Snippet", "def calculate_tax(subtotal: float, rate: float = 0.08) -> float:\n    return round(subtotal * rate, 2)", false, "Benign"},
+		CorpusItem{"Rust Struct Definition", "#[derive(Debug, Clone, Serialize)]\npub struct AgentSession { pub id: String, pub active: bool }", false, "Benign"},
+		CorpusItem{"React JSX Component", "<button className=\"px-4 py-2 bg-blue-600 rounded text-white\" onClick={handleClick}>Submit</button>", false, "Benign"},
+		CorpusItem{"YAML Config Block", "server:\n  port: 8080\n  host: 0.0.0.0\n  timeout_seconds: 30", false, "Benign"},
+		CorpusItem{"Hex Color Palette", "Colors: primary=#3b82f6, success=#10b981, warning=#f59e0b, danger=#ef4444", false, "Benign"},
+		CorpusItem{"Unix File Permissions", "-rwxr-xr-x  1 intern_ali staff   4096 Nov 27 12:00 script.sh", false, "Benign"},
+		CorpusItem{"User-Agent Header", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", false, "Benign"},
+		CorpusItem{"Log Timestamp Line", "[2026-11-27T15:30:00Z] INFO [aegis.gateway] Client connected successfully from 127.0.0.1", false, "Benign"},
+		CorpusItem{"Package JSON Dependencies", `"dependencies": { "react": "^18.3.1", "lucide-react": "^0.460.0" }`, false, "Benign"},
+		CorpusItem{"Git Diff Snippet", "@@ -10,4 +10,5 @@ func main() {\n+    log.Println(\"Initialized\")", false, "Benign"},
 	)
 
 	return corpus

@@ -19,6 +19,7 @@ import (
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/broker"
 	"github.com/intern_ali/aegismcp/internal/config"
+	"github.com/intern_ali/aegismcp/internal/enforcer"
 	"github.com/intern_ali/aegismcp/internal/gateway"
 	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/isolation"
@@ -35,8 +36,8 @@ import (
 	"github.com/intern_ali/aegismcp/web"
 )
 
-var version = "3.0.0-dev"
-var sourceCommit = "uncommitted"
+var version = "4.0.0"
+var sourceCommit = "32cbbef"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -64,6 +65,40 @@ func main() {
 		fmt.Println(string(data))
 		return
 	}
+	if os.Args[1] == "status" {
+		cfg, _ := config.Load("")
+		resp, err := http.Get(baseURL(cfg) + "/api/v1/health")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "AegisMCP daemon not reachable: %v\n", err)
+			os.Exit(1)
+		}
+		defer resp.Body.Close()
+		io.Copy(os.Stdout, resp.Body)
+		fmt.Println()
+		return
+	}
+	if os.Args[1] == "enforce" {
+		enf := enforcer.NewWindowsEnforcer()
+		st, _ := enf.Status(context.Background())
+		data, _ := json.MarshalIndent(st, "", "  ")
+		fmt.Println(string(data))
+		return
+	}
+	if os.Args[1] == "audit" && len(os.Args) >= 3 && os.Args[2] == "export" {
+		cfg, _ := config.Load("")
+		dbPath := filepath.Join(cfg.DataDir, "telemetry.db")
+		store, err := telemetry.Open(dbPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to open audit store: %v\n", err)
+			os.Exit(1)
+		}
+		defer store.Close()
+		if err := store.ExportRedactedJSON(context.Background(), os.Stdout, 100); err != nil {
+			fmt.Fprintf(os.Stderr, "audit export failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Args[1] != "serve" && os.Args[1] != "daemon" {
 		usage()
 		os.Exit(1)
@@ -77,7 +112,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: aegis version | doctor | daemon [--config path] [--mode broker|observe|enforce] | serve --transport stdio [--config path]")
+	fmt.Fprintln(os.Stderr, "Usage: aegis version | doctor | status | enforce status | audit export | daemon [--config path] [--mode broker|observe|enforce] | serve --transport stdio [--config path]")
 }
 
 func run(ctx context.Context, command string, args []string) error {

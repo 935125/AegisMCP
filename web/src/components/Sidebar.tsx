@@ -9,6 +9,7 @@ import {
   Boxes,
   RotateCcw,
   Sliders,
+  FlaskConical,
 } from 'lucide-react';
 
 export type PageId =
@@ -20,6 +21,7 @@ export type PageId =
   | 'vault'
   | 'workers'
   | 'replay'
+  | 'research'
   | 'settings';
 
 interface SidebarProps {
@@ -47,6 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'vault', label: 'Credential Vault', icon: <KeyRound className="w-4 h-4" /> },
     { id: 'workers', label: 'Worker Isolation', icon: <Boxes className="w-4 h-4" /> },
     { id: 'replay', label: 'Policy Replay', icon: <RotateCcw className="w-4 h-4" /> },
+    { id: 'research', label: 'Security Research', icon: <FlaskConical className="w-4 h-4" /> },
     { id: 'settings', label: 'Diagnostics & Settings', icon: <Sliders className="w-4 h-4" /> },
   ];
 

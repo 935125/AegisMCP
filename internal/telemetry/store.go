@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -500,6 +501,17 @@ func (s *Store) Unsubscribe(ch chan<- *Event) {
 
 // Close closes the underlying database connection.
 func (s *Store) Close() error { return s.db.Close() }
+
+// ExportRedactedJSON queries up to limit audit events and writes them as formatted JSON to w.
+func (s *Store) ExportRedactedJSON(ctx context.Context, w io.Writer, limit int) error {
+	events, err := s.Query(ctx, limit, 0, "", "")
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(events)
+}
 
 // MarshalSSE marshals an event for SSE live transmission.
 func (e *Event) MarshalSSE() ([]byte, error) {

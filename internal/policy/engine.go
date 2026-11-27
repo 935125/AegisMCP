@@ -62,6 +62,12 @@ type Capability struct {
 	ValidUntil        string   `yaml:"valid_until,omitempty" json:"valid_until,omitempty"`
 	RequestsPerMinute int      `yaml:"requests_per_minute,omitempty" json:"requests_per_minute,omitempty"`
 	RequiresApproval  bool     `yaml:"requires_approval,omitempty" json:"requires_approval,omitempty"`
+	HTTPMethods       []string `yaml:"http_methods,omitempty" json:"http_methods,omitempty"`
+	URLPaths          []string `yaml:"url_paths,omitempty" json:"url_paths,omitempty"`
+	CredentialScope   string   `yaml:"credential_scope,omitempty" json:"credential_scope,omitempty"`
+	MaxExecutionCount int      `yaml:"max_execution_count,omitempty" json:"max_execution_count,omitempty"`
+	Workspace         string   `yaml:"workspace,omitempty" json:"workspace,omitempty"`
+	SingleUse         bool     `yaml:"single_use,omitempty" json:"single_use,omitempty"`
 }
 
 // ExplicitDeny defines a rule that takes precedence over capability grants.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/broker"
 	"github.com/intern_ali/aegismcp/internal/config"
+	"github.com/intern_ali/aegismcp/internal/enforcer"
 	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
@@ -203,5 +205,39 @@ func TestBaselineComparisonResearchMatrix(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestBaselineE_WithOSNetworkEnforcement(t *testing.T) {
+	// Baseline E evaluates AegisMCP 4.0 with OS-backed network egress enforcement
+	// compared to Cooperative mode (Baselines A-D).
+	enf := enforcer.NewWindowsEnforcer()
+	st, err := enf.Status(context.Background())
+	if err != nil {
+		t.Fatalf("enforcer status: %v", err)
+	}
+
+	// 1. Cooperative Mode limitation disclosure is verified
+	if st.Mode == enforcer.ModeCooperative {
+		foundLimitation := false
+		for _, lim := range st.Limitations {
+			if strings.Contains(lim, "Direct raw network egress cannot be blocked") || strings.Contains(lim, "Job Objects manage process lifecycle") {
+				foundLimitation = true
+				break
+			}
+		}
+		if !foundLimitation {
+			t.Error("expected honest disclosure of Cooperative Mode egress limitation")
+		}
+	}
+
+	// 2. Enforce mode activation requires Administrator privileges
+	err = enf.Install(context.Background(), enforcer.EnforcementPolicy{
+		Mode: enforcer.ModeEnforced,
+	})
+	if err != nil {
+		if !strings.Contains(err.Error(), "ENFORCEMENT_UNAVAILABLE") {
+			t.Errorf("expected ENFORCEMENT_UNAVAILABLE when unprivileged, got %v", err)
+		}
 	}
 }
