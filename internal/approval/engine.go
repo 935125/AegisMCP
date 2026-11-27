@@ -182,7 +182,7 @@ func (e *Engine) Create(
 	e.mu.Lock()
 	if len(e.challenges) >= 10_000 {
 		for id, old := range e.challenges {
-			if time.Now().After(old.ExpiresAt) {
+			if time.Now().After(old.ExpiresAt) || old.Status == StatusConsumed || old.Status == StatusDenied {
 				delete(e.challenges, id)
 			}
 		}
