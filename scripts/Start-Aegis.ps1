@@ -1,4 +1,4 @@
-﻿# Start-Aegis.ps1 — Start the AegisMCP security runtime
+# Start-Aegis.ps1 — Start the AegisMCP security runtime
 param(
     [string]$GoPath = "D:\GoToolchain\go\bin\go.exe",
     [string]$Mode = "broker",

@@ -1,4 +1,4 @@
-﻿# Test-Aegis.ps1 — Run all Go tests for AegisMCP
+# Test-Aegis.ps1 — Run all Go tests for AegisMCP
 param(
     [string]$GoPath = "D:\GoToolchain\go\bin\go.exe",
     [switch]$Race,

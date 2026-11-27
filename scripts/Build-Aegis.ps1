@@ -1,4 +1,4 @@
-﻿# Build-Aegis.ps1 — Build the AegisMCP Go backend and frontend
+# Build-Aegis.ps1 — Build the AegisMCP Go backend and frontend
 param(
     [string]$GoPath = "D:\GoToolchain\go\bin\go.exe",
     [string]$OutputDir = "D:\AegisMCP\bin",

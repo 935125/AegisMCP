@@ -1,0 +1,88 @@
+import React, { useState, useEffect } from 'react';
+import { Sidebar, PageId } from './components/Sidebar';
+import { Header } from './components/Header';
+import { Overview } from './pages/Overview';
+import { LiveEvents } from './pages/LiveEvents';
+import { FlowGraph } from './pages/FlowGraph';
+import { PolicyManager } from './pages/PolicyManager';
+import { ApprovalCenter } from './pages/ApprovalCenter';
+import { VaultView } from './pages/VaultView';
+import { WorkerManagement } from './pages/WorkerManagement';
+import { PolicyReplay } from './pages/PolicyReplay';
+import { Settings } from './pages/Settings';
+import { api } from './services/api';
+import { SecurityStatus, SecurityEvent, ApprovalChallenge } from './types';
+
+export const App: React.FC = () => {
+  const [currentPage, setCurrentPage] = useState<PageId>('overview');
+  const [status, setStatus] = useState<SecurityStatus | null>(null);
+  const [events, setEvents] = useState<SecurityEvent[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalChallenge[]>([]);
+
+  const loadData = async () => {
+    try {
+      const s = await api.getStatus();
+      setStatus(s);
+    } catch {
+      // connecting
+    }
+
+    try {
+      const ev = await api.getEvents();
+      setEvents(ev.events || []);
+    } catch {
+      // connecting
+    }
+
+    try {
+      const ap = await api.getApprovals();
+      setApprovals(ap.approvals || []);
+    } catch {
+      // connecting
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+    const interval = setInterval(loadData, 5000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-navy-950 text-slate-100">
+      <Sidebar
+        currentPage={currentPage}
+        onSelectPage={setCurrentPage}
+        pendingApprovalsCount={pendingApprovalsCount}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        <Header status={status} onRefresh={loadData} />
+
+        <main className="flex-1 overflow-y-auto">
+          {currentPage === 'overview' && (
+            <Overview
+              status={status}
+              events={events}
+              approvals={approvals}
+              onSelectEvent={() => setCurrentPage('events')}
+              onNavigateToApprovals={() => setCurrentPage('approvals')}
+            />
+          )}
+          {currentPage === 'events' && <LiveEvents events={events} />}
+          {currentPage === 'flow' && <FlowGraph />}
+          {currentPage === 'policies' && <PolicyManager />}
+          {currentPage === 'approvals' && (
+            <ApprovalCenter approvals={approvals} onRefresh={loadData} />
+          )}
+          {currentPage === 'vault' && <VaultView />}
+          {currentPage === 'workers' && <WorkerManagement status={status} />}
+          {currentPage === 'replay' && <PolicyReplay events={events} />}
+          {currentPage === 'settings' && <Settings status={status} />}
+        </main>
+      </div>
+    </div>
+  );
+};

@@ -1,4 +1,4 @@
-﻿# Stop-Aegis.ps1 — Stop any running AegisMCP processes
+# Stop-Aegis.ps1 — Stop any running AegisMCP processes
 param(
     [int]$ManagementPort = 8787
 )

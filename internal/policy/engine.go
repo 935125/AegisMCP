@@ -321,11 +321,18 @@ func matchesAction(patterns []string, value string) bool {
 }
 func matchesResource(patterns []string, value string) bool {
 	value = normalizeResource(value)
+	if value == "" {
+		return false
+	}
 	for _, p := range patterns {
 		if p == "*" {
 			return true
 		}
-		if strings.EqualFold(normalizeResource(p), value) {
+		normP := normalizeResource(p)
+		if strings.EqualFold(normP, value) {
+			return true
+		}
+		if matched, err := filepath.Match(normP, value); err == nil && matched {
 			return true
 		}
 	}
