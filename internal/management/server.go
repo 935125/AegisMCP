@@ -337,7 +337,14 @@ func (s *Server) handleApprovalAction(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 503, "audit unavailable")
 		return
 	}
-	if err := s.audit.Record(r.Context(), &telemetry.Event{EventType: telemetry.EventApprovalConsumed, Principal: "human-admin", ApprovalRef: challengeID, Decision: "HUMAN_" + strings.ToUpper(action)}); err != nil {
+	if err := s.audit.Record(r.Context(), &telemetry.Event{
+		EventType:          telemetry.EventApprovalConsumed,
+		Principal:          "human-admin",
+		ApprovalRef:        challengeID,
+		Decision:           "HUMAN_" + strings.ToUpper(action),
+		Allowed:            action == "approve",
+		ProtectionBoundary: telemetry.BoundaryGateway,
+	}); err != nil {
 		s.writeError(w, 503, "audit unavailable")
 		return
 	}

@@ -125,3 +125,56 @@ func TestTrustedStartupAndRotationEnrollDLPWithoutExecutionRetrieval(t *testing.
 		t.Fatal("DLP startup enrollment counted as execution retrieval")
 	}
 }
+
+func TestCanarySecretTracingAndLeakAudit(t *testing.T) {
+	v := vault.NewMemoryVault()
+	registry := &scanner.Registry{}
+	if err := v.AttachRegistry(registry); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Generate canary
+	canaryToken, err := v.RegisterCanary("prod_canary_01")
+	if err != nil {
+		t.Fatalf("RegisterCanary failed: %v", err)
+	}
+	if !strings.HasPrefix(canaryToken, "aegis_canary_") {
+		t.Fatalf("unexpected canary format: %q", canaryToken)
+	}
+
+	canaries := v.Canaries()
+	if len(canaries) != 1 || canaries[0] != "prod_canary_01" {
+		t.Fatalf("unexpected canaries list: %v", canaries)
+	}
+
+	// 2. Scan content with canary -> triggers DetectionCanarySecret
+	scan := scanner.NewScanner(nil, registry)
+	res := scan.Scan("Incident debug log: token=" + canaryToken)
+	if !res.Blocked {
+		t.Fatal("expected canary token to be blocked by DLP scanner")
+	}
+	if res.DetectionType != scanner.DetectionCanarySecret {
+		t.Errorf("expected DetectionCanarySecret, got %v", res.DetectionType)
+	}
+
+	// 3. Audit canary leakage on clean corpus
+	cleanCorpus := []string{
+		"Ordinary diagnostic message from gateway",
+		"HTTP 200 OK received for issue creation",
+		"User authenticated Alice successfully",
+	}
+	findings := registry.AuditCanaryLeakage(cleanCorpus)
+	if len(findings) != 0 {
+		t.Errorf("expected 0 canary leaks in clean corpus, got %d", len(findings))
+	}
+
+	// 4. Audit canary leakage with contaminated payload
+	dirtyCorpus := append(cleanCorpus, "ERROR: connection failed with bearer "+canaryToken)
+	findings = registry.AuditCanaryLeakage(dirtyCorpus)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 canary leak finding, got %d", len(findings))
+	}
+	if findings[0].Index != 3 {
+		t.Errorf("expected leak at index 3, got %d", findings[0].Index)
+	}
+}

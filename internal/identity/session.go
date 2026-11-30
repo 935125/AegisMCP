@@ -2,6 +2,7 @@
 package identity
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,6 +74,7 @@ type SessionManager struct {
 	contexts    map[string]*AuthorizationContext
 	revocations map[string]*RevocationRecord
 	identities  map[string]*RuntimeIdentity
+	secrets     map[string][]byte
 }
 
 // NewSessionManager creates a new SessionManager.
@@ -81,6 +83,7 @@ func NewSessionManager() *SessionManager {
 		contexts:    make(map[string]*AuthorizationContext),
 		revocations: make(map[string]*RevocationRecord),
 		identities:  make(map[string]*RuntimeIdentity),
+		secrets:     make(map[string][]byte),
 	}
 }
 
@@ -99,6 +102,11 @@ func (sm *SessionManager) CreateSession(ident RuntimeIdentity, principalID, prin
 		return nil, fmt.Errorf("identity: random generation failed: %w", err)
 	}
 	sessionID := "ses_" + hex.EncodeToString(raw)
+
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, fmt.Errorf("identity: resumption secret generation failed: %w", err)
+	}
 
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
@@ -121,6 +129,7 @@ func (sm *SessionManager) CreateSession(ident RuntimeIdentity, principalID, prin
 	defer sm.mu.Unlock()
 	sm.contexts[sessionID] = ac
 	sm.identities[sessionID] = &ident
+	sm.secrets[sessionID] = secret
 
 	return ac, nil
 }
@@ -165,6 +174,68 @@ func (sm *SessionManager) Revoke(sessionID, reason string) error {
 		Reason:    reason,
 	}
 	return nil
+}
+
+// IssueResumptionTicket generates a signed cryptographic resumption token for an active session.
+func (sm *SessionManager) IssueResumptionTicket(sessionID string) (string, error) {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	secret, exists := sm.secrets[sessionID]
+	if !exists {
+		return "", fmt.Errorf("identity: session %q has no resumption secret", sessionID)
+	}
+	ac, exists := sm.contexts[sessionID]
+	if !exists {
+		return "", fmt.Errorf("identity: session %q not found", sessionID)
+	}
+	ident := sm.identities[sessionID]
+	workspaceID := ""
+	if ident != nil {
+		workspaceID = ident.WorkspaceID
+	}
+
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(sessionID + "|" + ac.Principal.ID + "|" + workspaceID + "|" + ac.CreatedAt.Format(time.RFC3339Nano)))
+	return "tkt_" + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+// VerifyResumptionTicket cryptographically verifies an HMAC-SHA256 resumption token.
+func (sm *SessionManager) VerifyResumptionTicket(sessionID, ticket string) error {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+
+	secret, exists := sm.secrets[sessionID]
+	if !exists {
+		return fmt.Errorf("SESSION_NOT_FOUND: session %q has no resumption secret", sessionID)
+	}
+	ac, exists := sm.contexts[sessionID]
+	if !exists {
+		return fmt.Errorf("SESSION_NOT_FOUND: session %q does not exist", sessionID)
+	}
+	ident := sm.identities[sessionID]
+	workspaceID := ""
+	if ident != nil {
+		workspaceID = ident.WorkspaceID
+	}
+
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(sessionID + "|" + ac.Principal.ID + "|" + workspaceID + "|" + ac.CreatedAt.Format(time.RFC3339Nano)))
+	expected := "tkt_" + hex.EncodeToString(mac.Sum(nil))
+
+	if !hmac.Equal([]byte(ticket), []byte(expected)) {
+		return fmt.Errorf("INVALID_RESUMPTION_TICKET: cryptographic verification failed for session %q", sessionID)
+	}
+	return nil
+}
+
+// ResumeSessionWithTicket resumes an active session verifying both cryptographic ticket possession
+// and matching principal/workspace bindings.
+func (sm *SessionManager) ResumeSessionWithTicket(sessionID, ticket, expectedPrincipal, expectedWorkspace string) (*AuthorizationContext, error) {
+	if err := sm.VerifyResumptionTicket(sessionID, ticket); err != nil {
+		return nil, err
+	}
+	return sm.ResumeSession(sessionID, expectedPrincipal, expectedWorkspace)
 }
 
 // ResumeSession supports reconnect taint survival. When an agent reconnects presenting an

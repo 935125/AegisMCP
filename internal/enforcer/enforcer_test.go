@@ -46,6 +46,13 @@ func TestEnforcerLifecycleCooperative(t *testing.T) {
 		t.Errorf("expected current PID %d in monitored list, got %v", os.Getpid(), st.MonitoredPIDs)
 	}
 
+	if st.SupervisionMechanism == "" {
+		t.Error("expected non-empty SupervisionMechanism")
+	}
+	if st.FilteringMechanism == "" {
+		t.Error("expected non-empty FilteringMechanism")
+	}
+
 	// 4. Cleanup and remove
 	if err := enf.Remove(ctx); err != nil {
 		t.Fatalf("Remove failed: %v", err)

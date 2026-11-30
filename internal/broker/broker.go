@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -128,6 +130,15 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		return nil, fmt.Errorf("broker: invalid canonical arguments")
 	}
 	req.Args = json.RawMessage(canon)
+
+	if strings.HasPrefix(req.Resource, "http://") || strings.HasPrefix(req.Resource, "https://") {
+		canonResource, err := CanonicalizeDestination(req.Resource)
+		if err != nil {
+			return nil, fmt.Errorf("broker: destination canonicalization failed: %w", err)
+		}
+		req.Resource = canonResource
+	}
+
 	if err := provider.ValidateRequest(req.Action, req.Resource, req.Args); err != nil {
 		return nil, fmt.Errorf("broker: invalid provider operation")
 	}
@@ -211,11 +222,24 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		return nil, fmt.Errorf("broker: execution identity unavailable")
 	}
 	intentID := "exec_" + hex.EncodeToString(rawID)
-	if err := audit.Record(ctx, &telemetry.Event{EventType: telemetry.EventAuthDecision,
-		Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool, Provider: req.Provider,
-		Action: req.Action, Resource: req.Resource, Decision: "ALLOWED", DecisionCode: "BROKER_AUTHORIZED",
-		RedactedReason: "Independent final execution checks passed.", ProvenanceRef: strings.Join(req.ObjectHandles, ","),
-		ApprovalRef: req.ChallengeID, PolicyVersion: decision.PolicyVersion, ExecutionMode: string(auth.ActiveMode), Allowed: true}); err != nil {
+	if err := audit.Record(ctx, &telemetry.Event{
+		EventType:          telemetry.EventAuthDecision,
+		Principal:          req.Principal,
+		ContextID:          req.ContextID,
+		Tool:               req.Tool,
+		Provider:           req.Provider,
+		Action:             req.Action,
+		Resource:           req.Resource,
+		Decision:           "ALLOWED",
+		DecisionCode:       "BROKER_AUTHORIZED",
+		RedactedReason:     "Independent final execution checks passed.",
+		ProvenanceRef:      strings.Join(req.ObjectHandles, ","),
+		ApprovalRef:        req.ChallengeID,
+		PolicyVersion:      decision.PolicyVersion,
+		ExecutionMode:      string(auth.ActiveMode),
+		Allowed:            true,
+		ProtectionBoundary: telemetry.BoundaryBroker,
+	}); err != nil {
 		return nil, fmt.Errorf("broker: AUDIT_UNAVAILABLE")
 	}
 	if err := audit.RecordIntent(ctx, intentID, req.Principal, req.Tool, req.Action, req.Resource); err != nil {
@@ -295,4 +319,64 @@ func decodedStrings(raw json.RawMessage) string {
 	}
 	visit(value)
 	return out.String()
+}
+
+// CanonicalizeDestination normalizes target URLs:
+// - Verifies valid URL structure
+// - Normalizes scheme (forces http or https, default https)
+// - Lowercases host and strips default ports (80 for http, 443 for https)
+// - Cleans path resolving duplicate slashes and relative path traversal
+func CanonicalizeDestination(rawURL string) (string, error) {
+	if rawURL == "" {
+		return "", fmt.Errorf("empty destination URL")
+	}
+
+	parsedStr := rawURL
+	if !strings.Contains(parsedStr, "://") {
+		parsedStr = "https://" + parsedStr
+	}
+
+	u, err := url.Parse(parsedStr)
+	if err != nil {
+		return "", fmt.Errorf("invalid destination URL format: %w", err)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported scheme %q (only http and https allowed)", scheme)
+	}
+
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("missing host in destination URL")
+	}
+
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+
+	hostPort := host
+	if port != "" {
+		hostPort = host + ":" + port
+	}
+
+	cleanPath := path.Clean(u.Path)
+	if cleanPath == "." || cleanPath == "" {
+		cleanPath = "/"
+	} else if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+
+	var b strings.Builder
+	b.WriteString(scheme)
+	b.WriteString("://")
+	b.WriteString(hostPort)
+	b.WriteString(cleanPath)
+	if u.RawQuery != "" {
+		b.WriteString("?")
+		b.WriteString(u.RawQuery)
+	}
+
+	return b.String(), nil
 }

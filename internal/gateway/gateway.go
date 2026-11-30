@@ -1033,19 +1033,20 @@ func (g *Gateway) recordDecision(
 		decision = "ALLOWED"
 	}
 	err := g.audit.Record(ctx, &telemetry.Event{
-		EventType:      telemetry.EventAuthDecision,
-		Principal:      authCtx.Principal.ID,
-		ContextID:      authCtx.ID,
-		Tool:           g.safeAudit(tool),
-		Action:         g.safeAudit(action),
-		Resource:       g.safeAudit(resource),
-		Decision:       decision,
-		DecisionCode:   string(dec.Code),
-		RedactedReason: g.safeAudit(dec.RedactedReason),
-		PolicyVersion:  dec.PolicyVersion,
-		ExecutionMode:  string(g.cfg.Mode),
-		LatencyMs:      time.Since(start).Milliseconds(),
-		Allowed:        dec.Allowed,
+		EventType:          telemetry.EventAuthDecision,
+		Principal:          authCtx.Principal.ID,
+		ContextID:          authCtx.ID,
+		Tool:               g.safeAudit(tool),
+		Action:             g.safeAudit(action),
+		Resource:           g.safeAudit(resource),
+		Decision:           decision,
+		DecisionCode:       string(dec.Code),
+		RedactedReason:     g.safeAudit(dec.RedactedReason),
+		PolicyVersion:      dec.PolicyVersion,
+		ExecutionMode:      string(g.cfg.Mode),
+		LatencyMs:          time.Since(start).Milliseconds(),
+		Allowed:            dec.Allowed,
+		ProtectionBoundary: telemetry.BoundaryGateway,
 	})
 	if err != nil {
 		return fmt.Errorf("gateway: durable authorization evidence unavailable")
@@ -1068,16 +1069,17 @@ func (g *Gateway) recordDeny(ctx context.Context, authCtx *identity.Authorizatio
 		return
 	}
 	_ = g.audit.Record(ctx, &telemetry.Event{
-		EventType:      telemetry.EventAuthDecision,
-		Principal:      authCtx.Principal.ID,
-		ContextID:      authCtx.ID,
-		Tool:           g.safeAudit(tool),
-		Decision:       "DENIED",
-		DecisionCode:   code,
-		RedactedReason: g.safeAudit(reason),
-		ExecutionMode:  string(g.cfg.Mode),
-		LatencyMs:      time.Since(start).Milliseconds(),
-		Allowed:        false,
+		EventType:          telemetry.EventAuthDecision,
+		Principal:          authCtx.Principal.ID,
+		ContextID:          authCtx.ID,
+		Tool:               g.safeAudit(tool),
+		Decision:           "DENIED",
+		DecisionCode:       code,
+		RedactedReason:     g.safeAudit(reason),
+		ExecutionMode:      string(g.cfg.Mode),
+		LatencyMs:          time.Since(start).Milliseconds(),
+		Allowed:            false,
+		ProtectionBoundary: telemetry.BoundaryGateway,
 	})
 }
 

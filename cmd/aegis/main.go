@@ -278,7 +278,15 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	mux.Handle("/internal/mcp", bridge)
 	mux.Handle("/", mgmt)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 16 * 1024, BaseContext: func(net.Listener) context.Context { return ctx }}
-	if err := audit.Record(ctx, &telemetry.Event{EventType: telemetry.EventSystemStartup, Principal: "system", ContextID: ac.ID, Decision: "STARTED", ExecutionMode: string(cfg.Mode)}); err != nil {
+	if err := audit.Record(ctx, &telemetry.Event{
+		EventType:          telemetry.EventSystemStartup,
+		Principal:          "system",
+		ContextID:          ac.ID,
+		Decision:           "STARTED",
+		ExecutionMode:      string(cfg.Mode),
+		Allowed:            true,
+		ProtectionBoundary: telemetry.BoundaryGateway,
+	}); err != nil {
 		return err
 	}
 	errors := make(chan error, 1)

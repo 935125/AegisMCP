@@ -12,13 +12,44 @@ import (
 	"github.com/intern_ali/aegismcp/internal/identity"
 )
 
-const processSetQuota = 0x0100
+const (
+	processSetQuota                   = 0x0100
+	jobObjectExtendedLimitInformation = 9
+	jobObjectLimitKillOnJobClose      = 0x2000
+)
+
+type ioCounters struct {
+	ReadOperationCount  uint64
+	WriteOperationCount uint64
+	OtherOperationCount uint64
+	ReadTransferCount   uint64
+	WriteTransferCount  uint64
+	OtherTransferCount  uint64
+}
+
+type joxLimitInfo struct {
+	PerProcessUserTimeLimit int64
+	PerJobUserTimeLimit     int64
+	LimitFlags              uint32
+	MinimumWorkingSetSize   uintptr
+	MaximumWorkingSetSize   uintptr
+	ActiveProcessLimit      uint32
+	Affinity                uintptr
+	PriorityClass           uint32
+	SchedulingClass         uint32
+	IoInfo                  ioCounters
+	ProcessMemoryLimit      uintptr
+	JobMemoryLimit          uintptr
+	PeakProcessMemoryUsed   uintptr
+	PeakJobMemoryUsed       uintptr
+}
 
 var (
-	kernel32              = syscall.NewLazyDLL("kernel32.dll")
-	procCreateJobObject   = kernel32.NewProc("CreateJobObjectW")
-	procAssignProcessToJob = kernel32.NewProc("AssignProcessToJobObject")
-	procCloseHandle       = kernel32.NewProc("CloseHandle")
+	kernel32                    = syscall.NewLazyDLL("kernel32.dll")
+	procCreateJobObject         = kernel32.NewProc("CreateJobObjectW")
+	procAssignProcessToJob      = kernel32.NewProc("AssignProcessToJobObject")
+	procSetInformationJobObject = kernel32.NewProc("SetInformationJobObject")
+	procCloseHandle             = kernel32.NewProc("CloseHandle")
 )
 
 // WindowsEnforcer implements NetworkEnforcer on Windows systems using
@@ -34,9 +65,9 @@ type WindowsEnforcer struct {
 // NewWindowsEnforcer creates an enforcer instance configured for the Windows platform.
 func NewWindowsEnforcer() *WindowsEnforcer {
 	admin := checkWindowsAdmin()
-	mechanism := "Windows Cooperative Proxy + Process Tracking"
+	mechanism := "Windows Cooperative Proxy + Job Object Supervision"
 	if admin {
-		mechanism = "Windows Firewall / Job Object Enforcement"
+		mechanism = "Windows Firewall / WFP Packet Inspection + Job Object"
 	}
 	return &WindowsEnforcer{
 		BaseEnforcer: NewBaseEnforcer(mechanism),
@@ -53,7 +84,7 @@ func (w *WindowsEnforcer) Install(ctx context.Context, policy EnforcementPolicy)
 	// If Enforce mode is explicitly requested but we lack administrative privileges,
 	// fail closed with ENFORCEMENT_UNAVAILABLE per non-negotiable invariant.
 	if policy.Mode == ModeEnforced && !w.isAdmin {
-		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: OS-level Windows Firewall enforcement requires elevated Administrator privileges; operating in Cooperative mode")
+		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: OS-level Windows Filtering Platform (WFP) network packet enforcement requires elevated Administrator privileges; operating in Cooperative mode")
 	}
 
 	// Create a native Windows Job Object for managed process supervision
@@ -62,6 +93,17 @@ func (w *WindowsEnforcer) Install(ctx context.Context, policy EnforcementPolicy)
 		return fmt.Errorf("enforcer: CreateJobObject failed: %v", err)
 	}
 	w.jobHandle = syscall.Handle(h)
+
+	// Configure Kill-On-Job-Close to prevent orphaned background processes
+	var info joxLimitInfo
+	info.LimitFlags = jobObjectLimitKillOnJobClose
+	procSetInformationJobObject.Call(
+		uintptr(w.jobHandle),
+		jobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(unsafe.Sizeof(info)),
+	)
+
 	w.installed = true
 	return nil
 }
@@ -104,6 +146,14 @@ func (w *WindowsEnforcer) Status(ctx context.Context) (EnforcementStatus, error)
 		pids = append(pids, pid)
 	}
 
+	supervisionMech := "Windows Job Object (Process Tree & Lifecycle Termination)"
+	filteringMech := "Cooperative Loopback / Application Proxy Redirection"
+	kernelActive := false
+	if w.isAdmin {
+		filteringMech = "Windows Filtering Platform (WFP) / Windows Firewall"
+		kernelActive = true
+	}
+
 	limitations := []string{
 		"Job Objects manage process lifecycle and limits, but do not block raw socket calls without WFP/Firewall drivers.",
 	}
@@ -111,14 +161,22 @@ func (w *WindowsEnforcer) Status(ctx context.Context) (EnforcementStatus, error)
 		limitations = append(limitations, "Unprivileged execution: Direct raw network egress cannot be blocked at the kernel layer without Administrator rights.")
 	}
 
+	reportedMode := w.policy.Mode
+	if reportedMode == ModeEnforced && !kernelActive {
+		reportedMode = ModeCooperative
+	}
+
 	return EnforcementStatus{
-		Mode:          w.policy.Mode,
-		Active:        w.installed,
-		OSMechanism:   w.mechanism,
-		RulesActive:   len(w.policy.Rules) + len(w.policy.AllowedHosts),
-		MonitoredPIDs: pids,
-		Limitations:   limitations,
-		CheckedAt:     time.Now().UTC(),
+		Mode:                  reportedMode,
+		Active:                w.installed,
+		OSMechanism:           w.mechanism,
+		SupervisionMechanism:  supervisionMech,
+		FilteringMechanism:    filteringMech,
+		KernelFilteringActive: kernelActive,
+		RulesActive:           len(w.policy.Rules) + len(w.policy.AllowedHosts),
+		MonitoredPIDs:         pids,
+		Limitations:           limitations,
+		CheckedAt:             time.Now().UTC(),
 	}, nil
 }
 

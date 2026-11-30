@@ -101,3 +101,62 @@ func TestSessionExpiration(t *testing.T) {
 		t.Fatal("expected GetSession to reject expired session")
 	}
 }
+
+func TestSessionResumptionTicketHMAC(t *testing.T) {
+	sm := identity.NewSessionManager()
+	ident := identity.RuntimeIdentity{
+		AgentID:     "agent-resumption-eval",
+		TransportID: "stdio",
+		WorkspaceID: "d:/AegisMCP",
+	}
+
+	ac, err := sm.CreateSession(ident, "dev-user", "Bob", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// 1. Issue resumption ticket
+	ticket, err := sm.IssueResumptionTicket(ac.ID)
+	if err != nil {
+		t.Fatalf("IssueResumptionTicket: %v", err)
+	}
+	if len(ticket) < 20 || ticket[:4] != "tkt_" {
+		t.Fatalf("unexpected ticket format: %q", ticket)
+	}
+
+	// 2. Elevate taint and resume with ticket
+	ac.ElevateTaint(identity.ClassRestricted)
+	resumed, err := sm.ResumeSessionWithTicket(ac.ID, ticket, "dev-user", "d:/AegisMCP")
+	if err != nil {
+		t.Fatalf("ResumeSessionWithTicket failed: %v", err)
+	}
+	if resumed.GetTaintClassification() != identity.ClassRestricted {
+		t.Errorf("expected Restricted taint to survive: got %v", resumed.GetTaintClassification())
+	}
+
+	// 3. Tampered ticket rejected
+	tamperedTicket := ticket[:len(ticket)-4] + "dead"
+	_, err = sm.ResumeSessionWithTicket(ac.ID, tamperedTicket, "dev-user", "d:/AegisMCP")
+	if err == nil {
+		t.Fatal("SECURITY FAILURE: resumed session with tampered HMAC ticket")
+	}
+
+	// 4. Stolen ticket for another session rejected
+	ac2, err := sm.CreateSession(ident, "dev-user", "Alice", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sm.ResumeSessionWithTicket(ac2.ID, ticket, "dev-user", "d:/AegisMCP")
+	if err == nil {
+		t.Fatal("SECURITY FAILURE: resumed session with ticket minted for a different session")
+	}
+
+	// 5. Revocation invalidates resumption with ticket
+	if err := sm.Revoke(ac.ID, "Revoked for security evaluation"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = sm.ResumeSessionWithTicket(ac.ID, ticket, "dev-user", "d:/AegisMCP")
+	if err == nil {
+		t.Fatal("SECURITY FAILURE: resumed revoked session with ticket")
+	}
+}

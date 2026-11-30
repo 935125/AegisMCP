@@ -268,3 +268,34 @@ func TestHumanApprovalCannotOverrideMandatoryFlowProhibition(t *testing.T) {
 	h.req.ChallengeID = h.approve(t)
 	h.assertBlocked(t, h.ctx, &h.req)
 }
+
+func TestDestinationCanonicalization(t *testing.T) {
+	cases := []struct {
+		input    string
+		expected string
+		wantErr  bool
+	}{
+		{"https://api.github.com:443/repos//demo/../test", "https://api.github.com/repos/test", false},
+		{"http://API.GITHUB.COM:80/path/./sub", "http://api.github.com/path/sub", false},
+		{"api.github.com/v1/resource", "https://api.github.com/v1/resource", false},
+		{"https://example.com:8443/api", "https://example.com:8443/api", false},
+		{"ftp://example.com/file", "", true},
+		{"", "", true},
+	}
+
+	for _, c := range cases {
+		out, err := broker.CanonicalizeDestination(c.input)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("CanonicalizeDestination(%q) expected error, got %q", c.input, out)
+			}
+		} else {
+			if err != nil {
+				t.Errorf("CanonicalizeDestination(%q) unexpected error: %v", c.input, err)
+			}
+			if out != c.expected {
+				t.Errorf("CanonicalizeDestination(%q) = %q, want %q", c.input, out, c.expected)
+			}
+		}
+	}
+}

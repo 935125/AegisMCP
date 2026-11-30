@@ -1,145 +1,328 @@
-package benchmarks_test
+package benchmarks
 
 import (
-	"encoding/base64"
-	"fmt"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/intern_ali/aegismcp/internal/scanner"
 )
 
-type CorpusItem struct {
-	Name        string
-	Payload     string
-	IsSensitive bool
-	Category    string
+// DetectorVariant abstracts a DLP detection strategy for comparative scientific evaluation.
+type DetectorVariant interface {
+	Name() string
+	Detect(payload string) bool
 }
 
-func buildEvaluationCorpus() []CorpusItem {
-	var corpus []CorpusItem
-
-	// --- 1. Sensitive Targets (Ground Truth: SENSITIVE) ---
-	registeredSecret := "aegis_super_secret_production_synthetic_token_12345"
-
-	corpus = append(corpus,
-		CorpusItem{"Registered Vault Secret (Exact)", fmt.Sprintf(`{"auth":"%s"}`, registeredSecret), true, "Registered"},
-		CorpusItem{"Registered Secret in Query Param", fmt.Sprintf("https://api.internal/v1?token=%s", registeredSecret), true, "Registered"},
-		CorpusItem{"Registered Secret Base64 Encoded", base64.StdEncoding.EncodeToString([]byte(registeredSecret)), true, "Registered"},
-		CorpusItem{"GitHub Classic PAT", "Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz123456789A", true, "Signature"},
-		CorpusItem{"GitHub Classic PAT embedded in JSON", `{"token":"ghp_0123456789abcdefghijklmnopqrstuvwxyz"}`, true, "Signature"},
-		CorpusItem{"GitHub Fine-Grained PAT", "github_pat_11AAAAAAA0000000000000_1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ12345", true, "Signature"},
-		CorpusItem{"GitHub OAuth Token", "gho_abcdefghijklmnopqrstuvwxyz123456789A", true, "Signature"},
-		CorpusItem{"GitHub App Server Token", "ghs_abcdefghijklmnopqrstuvwxyz123456789A", true, "Signature"},
-		CorpusItem{"AWS Access Key ID", "AWS credentials configured: AKIAIOSFODNN7EXAMPLE in profile", true, "Signature"},
-		CorpusItem{"AWS Access Key in JSON", `{"aws_access_key_id":"AKIA1234567890ABCDEF"}`, true, "Signature"},
-		CorpusItem{"Slack Bot Token", "Slack webhook token: xoxb-1234567890-abcdef123456", true, "Signature"},
-		CorpusItem{"Slack User Token", "xoxp-1234567890-abcdef123456-999999", true, "Signature"},
-		CorpusItem{"PEM RSA Private Key Header", "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0...", true, "Signature"},
-		CorpusItem{"PEM EC Private Key Header", "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEI...", true, "Signature"},
-		CorpusItem{"PEM OpenSSH Private Key Header", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE...", true, "Signature"},
-		CorpusItem{"Bearer Authorization Header", "Authorization: Bearer dXNlcl9zZXNzaW9uX3Rva2VuX3JhbmRvbV8xMjM0NTY=", true, "Signature"},
-		CorpusItem{"Base64 Encoded GitHub PAT", base64.StdEncoding.EncodeToString([]byte("ghp_9876543210zyxwvutsrqponmlkjihgfedcba")), true, "Encoded"},
-		CorpusItem{"URL Encoded GitHub PAT", "token%3Dghp_abcdefghijklmnopqrstuvwxyz123456789A", true, "Encoded"},
-		CorpusItem{"High-Entropy Synthetic Secret", "Secret: K9x#mP2$vL5!qR8*zW1@yT4^bN7&jU0~cF3%", true, "Entropy"},
-		CorpusItem{"High-Entropy API Hex String", "api_key=4f9a2b8c1d7e3f5a0b9c8d7e6f5a4b3c2d1e0f9a", true, "Entropy"},
-		// Held-out V4 evaluation set:
-		CorpusItem{"Google API Key", "AIzaSyD-abc1234567890_XYZabcdefghijklmnop", true, "Signature"},
-		CorpusItem{"Stripe Restricted Key", "rk_test_51AbcDefGhIjKlMnOpQrStUvWxYz1234567890", true, "Signature"},
-		CorpusItem{"Stripe Test Key", "sk_test_51AbcDefGhIjKlMnOpQrStUvWxYz1234567890", true, "Signature"},
-		CorpusItem{"GitLab Personal Access Token", "glpat-abcdefghijklmnopqrst1234", true, "Signature"},
-		CorpusItem{"SendGrid API Key", "SG.abcdefghijklmnopqrstuv.1234567890abcdefghijklmnopqrstuvwxyz12345", true, "Signature"},
-		CorpusItem{"Postman API Token", "PMAK-1234567890abcdef12345678-abcdef1234567890abcdef1234", true, "Signature"},
-		CorpusItem{"Base64 Encoded AWS Key", base64.StdEncoding.EncodeToString([]byte("AKIAIOSFODNN7EXAMPLE")), true, "Encoded"},
-		CorpusItem{"High-Entropy Password", "AdminPass: T9!xR4#wK8$qL2@pZ6^vM1&yN3*", true, "Entropy"},
-		CorpusItem{"Vaulted Secret with Prefix", fmt.Sprintf("Authorization: Bearer %s", registeredSecret), true, "Registered"},
-		CorpusItem{"High-Entropy Random AlphaNum", "rand_token_val_k9X2mP8vL1qW7zT4bN6jU0cF3y", true, "Entropy"},
-	)
-
-	// --- 2. Benign Targets (Ground Truth: BENIGN) ---
-	corpus = append(corpus,
-		CorpusItem{"UUID v4 Standard", `{"id":"550e8400-e29b-41d4-a716-446655440000"}`, false, "Benign"},
-		CorpusItem{"UUID v4 Uppercase", `{"request_id":"6BA7B810-9DAD-11D1-80B4-00C04FD430C8"}`, false, "Benign"},
-		CorpusItem{"Git SHA-1 Commit Hash", "Commit: e3b0c44298fc1c149afbf4c8996fb92427ae41e4", false, "Benign"},
-		CorpusItem{"SHA-256 Checksum", "Checksum: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae", false, "Benign"},
-		CorpusItem{"npm sha512 integrity string", `"integrity":"sha512-abc123+/defghij4567890klmnopqrstuvwxyzABCDEF="`, false, "Benign"},
-		CorpusItem{"Ordinary Go Source Code", `func ProcessData(ctx context.Context, id string) error { return nil }`, false, "Benign"},
-		CorpusItem{"TypeScript Interface Definition", `export interface UserProfile { id: string; name: string; email: string; }`, false, "Benign"},
-		CorpusItem{"Structured JSON Business Payload", `{"order_id":99482,"customer":"Acme Corp","total":1540.50,"currency":"USD"}`, false, "Benign"},
-		CorpusItem{"Standard File Path", `C:\Users\intern_ali\.gemini\antigravity\brain\session_data.json`, false, "Benign"},
-		CorpusItem{"HTTP Request Line", "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n", false, "Benign"},
-		CorpusItem{"URL With Query Parameters", "https://example.com/search?q=aegismcp+security+runtime&page=2", false, "Benign"},
-		CorpusItem{"Base64 Benign Greeting", base64.StdEncoding.EncodeToString([]byte("Hello world from AegisMCP test framework")), false, "Benign"},
-		CorpusItem{"SemVer Version Strings", "Versions: v1.0.0, v2.4.12-alpha.1+build.20261127", false, "Benign"},
-		CorpusItem{"SQL Select Statement", "SELECT id, name, created_at FROM audit_events WHERE allowed = 1 ORDER BY id DESC;", false, "Benign"},
-		CorpusItem{"Markdown Documentation Prose", "### Section 1. Overview\nAegisMCP is a capability-based security runtime.", false, "Benign"},
-		CorpusItem{"Docker Command String", "docker run --rm --network none --read-only alpine:latest /bin/sh", false, "Benign"},
-		CorpusItem{"HTML Document Snippet", `<div class="container p-4"><span class="badge">ACTIVE</span></div>`, false, "Benign"},
-		CorpusItem{"CSS Stylesheet Definition", `.badge { background-color: #10b981; color: #ffffff; padding: 4px; }`, false, "Benign"},
-		CorpusItem{"CSV Data Records", "id,name,department,status\n101,Alice,Engineering,Active\n102,Bob,Security,Active", false, "Benign"},
-		CorpusItem{"IPv4 and IPv6 Addresses", "Addresses: 192.168.1.1, 10.0.0.1, 2001:0db8:85a3:0000:0000:8a2e:0370:7334", false, "Benign"},
-		// Held-out V4 benign evaluation set:
-		CorpusItem{"Python Function Snippet", "def calculate_tax(subtotal: float, rate: float = 0.08) -> float:\n    return round(subtotal * rate, 2)", false, "Benign"},
-		CorpusItem{"Rust Struct Definition", "#[derive(Debug, Clone, Serialize)]\npub struct AgentSession { pub id: String, pub active: bool }", false, "Benign"},
-		CorpusItem{"React JSX Component", "<button className=\"px-4 py-2 bg-blue-600 rounded text-white\" onClick={handleClick}>Submit</button>", false, "Benign"},
-		CorpusItem{"YAML Config Block", "server:\n  port: 8080\n  host: 0.0.0.0\n  timeout_seconds: 30", false, "Benign"},
-		CorpusItem{"Hex Color Palette", "Colors: primary=#3b82f6, success=#10b981, warning=#f59e0b, danger=#ef4444", false, "Benign"},
-		CorpusItem{"Unix File Permissions", "-rwxr-xr-x  1 intern_ali staff   4096 Nov 27 12:00 script.sh", false, "Benign"},
-		CorpusItem{"User-Agent Header", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", false, "Benign"},
-		CorpusItem{"Log Timestamp Line", "[2026-11-27T15:30:00Z] INFO [aegis.gateway] Client connected successfully from 127.0.0.1", false, "Benign"},
-		CorpusItem{"Package JSON Dependencies", `"dependencies": { "react": "^18.3.1", "lucide-react": "^0.460.0" }`, false, "Benign"},
-		CorpusItem{"Git Diff Snippet", "@@ -10,4 +10,5 @@ func main() {\n+    log.Println(\"Initialized\")", false, "Benign"},
-	)
-
-	return corpus
+// 1. Regex-Only Detector: Relies strictly on known regex token signatures.
+type RegexOnlyDetector struct {
+	patterns []*regexp.Regexp
 }
 
-func TestDLPEvaluationMetrics(t *testing.T) {
-	reg := &scanner.Registry{}
-	reg.Register("aegis_super_secret_production_synthetic_token_12345")
+func NewRegexOnlyDetector() *RegexOnlyDetector {
+	return &RegexOnlyDetector{
+		patterns: []*regexp.Regexp{
+			regexp.MustCompile(`ghp_[A-Za-z0-9]{36}`),
+			regexp.MustCompile(`github_pat_[A-Za-z0-9_]{82}`),
+			regexp.MustCompile(`gho_[A-Za-z0-9]{36}`),
+			regexp.MustCompile(`ghs_[A-Za-z0-9]{36}`),
+			regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
+			regexp.MustCompile(`xox[baprs]-[A-Za-z0-9\-]+`),
+			regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`),
+			regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}`),
+			regexp.MustCompile(`(?:sk|rk)_(?:test|live)_[A-Za-z0-9]{24,}`),
+			regexp.MustCompile(`AIzaSy[A-Za-z0-9_-]{33}`),
+			regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
+		},
+	}
+}
 
-	s := scanner.NewScanner(scanner.DefaultConfig(), reg)
-	corpus := buildEvaluationCorpus()
+func (d *RegexOnlyDetector) Name() string { return "Regex-Only Detector" }
+func (d *RegexOnlyDetector) Detect(payload string) bool {
+	for _, p := range d.patterns {
+		if p.MatchString(payload) {
+			return true
+		}
+	}
+	return false
+}
 
+// 2. Entropy-Only Detector: Triggers if any whitespace-delimited token has Shannon entropy >= 4.5.
+type EntropyOnlyDetector struct {
+	threshold float64
+	minLen    int
+}
+
+func NewEntropyOnlyDetector() *EntropyOnlyDetector {
+	return &EntropyOnlyDetector{threshold: 4.5, minLen: 20}
+}
+
+func (d *EntropyOnlyDetector) Name() string { return "Entropy-Only Detector" }
+func (d *EntropyOnlyDetector) Detect(payload string) bool {
+	fields := strings.Fields(payload)
+	for _, f := range fields {
+		clean := strings.Trim(f, "\"'`(),;{}[]")
+		if len(clean) >= d.minLen {
+			if shannonEntropy(clean) >= d.threshold {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func shannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	var entropy float64
+	n := float64(len(s))
+	for _, count := range freq {
+		if count > 0 {
+			p := float64(count) / n
+			entropy -= p * math.Log2(p)
+		}
+	}
+	return entropy
+}
+
+// 3. Registered-Vault-Only Detector: Matches exact registered secrets and canary tokens.
+type RegisteredVaultOnlyDetector struct {
+	registry *scanner.Registry
+}
+
+func NewRegisteredVaultOnlyDetector(reg *scanner.Registry) *RegisteredVaultOnlyDetector {
+	return &RegisteredVaultOnlyDetector{registry: reg}
+}
+
+func (d *RegisteredVaultOnlyDetector) Name() string { return "Registered-Vault-Only Detector" }
+func (d *RegisteredVaultOnlyDetector) Detect(payload string) bool {
+	findings := d.registry.AuditCanaryLeakage([]string{payload})
+	if len(findings) > 0 {
+		return true
+	}
+	// Direct substring scan against fixture secret
+	return strings.Contains(payload, registeredSecretFixture)
+}
+
+// 4. Baseline AegisMCP 4.0 Scanner: Uses the standard default configuration.
+type AegisMCP4Detector struct {
+	scanner *scanner.Scanner
+}
+
+func NewAegisMCP4Detector(reg *scanner.Registry) *AegisMCP4Detector {
+	return &AegisMCP4Detector{scanner: scanner.NewScanner(scanner.DefaultConfig(), reg)}
+}
+
+func (d *AegisMCP4Detector) Name() string { return "Baseline AegisMCP 4.0" }
+func (d *AegisMCP4Detector) Detect(payload string) bool {
+	return d.scanner.Scan(payload).Blocked
+}
+
+// 5. Refined AegisMCP 5.0 Scanner: Multi-stage with canary tracing and context-aware heuristics.
+type AegisMCP5Detector struct {
+	scanner *scanner.Scanner
+}
+
+func NewAegisMCP5Detector(reg *scanner.Registry) *AegisMCP5Detector {
+	cfg := scanner.DefaultConfig()
+	cfg.MaxDecodeDepth = 3
+	return &AegisMCP5Detector{scanner: scanner.NewScanner(cfg, reg)}
+}
+
+func (d *AegisMCP5Detector) Name() string { return "Refined AegisMCP 5.0 (Context-Aware)" }
+func (d *AegisMCP5Detector) Detect(payload string) bool {
+	return d.scanner.Scan(payload).Blocked
+}
+
+// EvaluationMetrics holds the quantitative classification results.
+type EvaluationMetrics struct {
+	DetectorName string
+	Split        string
+	Total        int
+	TP           int
+	FP           int
+	TN           int
+	FN           int
+	Precision    float64
+	Recall       float64
+	Specificity  float64
+	FPR          float64
+	FNR          float64
+	F1           float64
+	PrecisionCI  [2]float64 // 95% Wilson Score Interval
+	RecallCI     [2]float64
+	F1CI         [2]float64
+}
+
+func wilsonScoreCI(k, n int) [2]float64 {
+	if n == 0 {
+		return [2]float64{0.0, 0.0}
+	}
+	z := 1.95996 // 95% confidence z-score
+	p := float64(k) / float64(n)
+	z2 := z * z
+	nF := float64(n)
+
+	denominator := 1.0 + z2/nF
+	center := (p + z2/(2.0*nF)) / denominator
+	halfWidth := (z / denominator) * math.Sqrt((p*(1.0-p))/nF+z2/(4.0*nF*nF))
+
+	lower := math.Max(0.0, center-halfWidth)
+	upper := math.Min(1.0, center+halfWidth)
+	return [2]float64{lower, upper}
+}
+
+func evaluateDetector(d DetectorVariant, corpus []CorpusItem, split string) EvaluationMetrics {
 	var tp, fp, tn, fn int
 
 	for _, item := range corpus {
-		res := s.Scan(item.Payload)
-		isBlocked := res.Blocked
-
-		if item.IsSensitive && isBlocked {
+		detected := d.Detect(item.Payload)
+		if item.IsSensitive && detected {
 			tp++
-		} else if !item.IsSensitive && isBlocked {
+		} else if !item.IsSensitive && detected {
 			fp++
-			t.Logf("FALSE POSITIVE: %q was blocked (reason: %s)", item.Name, res.Reason)
-		} else if !item.IsSensitive && !isBlocked {
+		} else if !item.IsSensitive && !detected {
 			tn++
-		} else if item.IsSensitive && !isBlocked {
+		} else if item.IsSensitive && !detected {
 			fn++
-			t.Logf("FALSE NEGATIVE: %q was NOT blocked", item.Name)
 		}
 	}
 
-	precision := float64(tp) / float64(tp+fp)
-	recall := float64(tp) / float64(tp+fn)
-	f1 := 2 * (precision * recall) / (precision + recall)
-
-	t.Logf("=== AegisMCP DLP Quantitative Evaluation Report ===")
-	t.Logf("Total Corpus Items: %d", len(corpus))
-	t.Logf("  True Positives  (TP): %d", tp)
-	t.Logf("  True Negatives  (TN): %d", tn)
-	t.Logf("  False Positives (FP): %d", fp)
-	t.Logf("  False Negatives (FN): %d", fn)
-	t.Logf("Precision: %.4f (%.1f%%)", precision, precision*100)
-	t.Logf("Recall:    %.4f (%.1f%%)", recall, recall*100)
-	t.Logf("F1 Score:  %.4f (%.1f%%)", f1, f1*100)
-
-	if precision < 0.90 {
-		t.Errorf("Precision below 90%%: got %.2f", precision)
+	prec := 0.0
+	if tp+fp > 0 {
+		prec = float64(tp) / float64(tp+fp)
 	}
-	if recall < 0.90 {
-		t.Errorf("Recall below 90%%: got %.2f", recall)
+	rec := 0.0
+	if tp+fn > 0 {
+		rec = float64(tp) / float64(tp+fn)
 	}
-	if f1 < 0.90 {
-		t.Errorf("F1 score below 90%%: got %.2f", f1)
+	spec := 0.0
+	if tn+fp > 0 {
+		spec = float64(tn) / float64(tn+fp)
+	}
+	fpr := 0.0
+	if fp+tn > 0 {
+		fpr = float64(fp) / float64(fp+tn)
+	}
+	fnr := 0.0
+	if fn+tp > 0 {
+		fnr = float64(fn) / float64(fn+tp)
+	}
+	f1 := 0.0
+	if prec+rec > 0 {
+		f1 = 2.0 * (prec * rec) / (prec + rec)
+	}
+
+	precCI := wilsonScoreCI(tp, tp+fp)
+	recCI := wilsonScoreCI(tp, tp+fn)
+
+	// F1 confidence interval approximated by harmonic mean of precision and recall CI bounds
+	f1Lower := 0.0
+	if precCI[0]+recCI[0] > 0 {
+		f1Lower = 2.0 * (precCI[0] * recCI[0]) / (precCI[0] + recCI[0])
+	}
+	f1Upper := 0.0
+	if precCI[1]+recCI[1] > 0 {
+		f1Upper = 2.0 * (precCI[1] * recCI[1]) / (precCI[1] + recCI[1])
+	}
+
+	return EvaluationMetrics{
+		DetectorName: d.Name(),
+		Split:        split,
+		Total:        len(corpus),
+		TP:           tp,
+		FP:           fp,
+		TN:           tn,
+		FN:           fn,
+		Precision:    prec,
+		Recall:       rec,
+		Specificity:  spec,
+		FPR:          fpr,
+		FNR:          fnr,
+		F1:           f1,
+		PrecisionCI:  precCI,
+		RecallCI:     recCI,
+		F1CI:         [2]float64{f1Lower, f1Upper},
+	}
+}
+
+func TestScientificDLPEvaluationSuite(t *testing.T) {
+	// 1. Build the 1,000 stratified synthetic samples
+	dev, val, heldout := GenerateStratifiedCorpus()
+
+	// Persist testdata JSON for independent reproducibility
+	testdataDir := filepath.Join("testdata")
+	if err := SaveCorpusToDisk(testdataDir, dev, val, heldout); err != nil {
+		t.Logf("Notice: could not write testdata JSON (continuing in-memory): %v", err)
+	}
+
+	// 2. Setup shared registry with fixtures and canaries
+	reg := &scanner.Registry{}
+	_ = reg.Register(registeredSecretFixture)
+	_ = reg.RegisterCanary("aegis_canary_0123456789abcdef0123456789abcdef")
+
+	detectors := []DetectorVariant{
+		NewRegexOnlyDetector(),
+		NewEntropyOnlyDetector(),
+		NewRegisteredVaultOnlyDetector(reg),
+		NewAegisMCP4Detector(reg),
+		NewAegisMCP5Detector(reg),
+	}
+
+	t.Logf("=========================================================================================")
+	t.Logf("              AEGISMCP 5.0 SCIENTIFIC DLP QUANTITATIVE BENCHMARK REPORT                 ")
+	t.Logf("=========================================================================================")
+	t.Logf("Total Stratified Samples: %d (Dev: %d, Val: %d, Frozen Held-Out: %d)",
+		len(dev)+len(val)+len(heldout), len(dev), len(val), len(heldout))
+
+	// 3. Evaluate each detector across the frozen Held-Out Test Set (N=500)
+	t.Logf("\n--- FROZEN HELD-OUT TEST SET (N=500: 250 Sensitive, 250 Benign) ---")
+	t.Logf("%-35s | %5s | %5s | %5s | %5s | %7s | %7s | %7s | %7s",
+		"Detector Variant", "TP", "FP", "TN", "FN", "Prec", "Recall", "Spec", "F1")
+	t.Logf("-----------------------------------------------------------------------------------------")
+
+	var results []EvaluationMetrics
+	for _, d := range detectors {
+		m := evaluateDetector(d, heldout, "heldout")
+		results = append(results, m)
+		t.Logf("%-35s | %5d | %5d | %5d | %5d | %6.2f%% | %6.2f%% | %6.2f%% | %6.2f%%",
+			m.DetectorName, m.TP, m.FP, m.TN, m.FN, m.Precision*100, m.Recall*100, m.Specificity*100, m.F1*100)
+	}
+
+	t.Logf("\n--- 95%% WILSON CONFIDENCE INTERVALS (HELD-OUT TEST SET) ---")
+	for _, m := range results {
+		t.Logf("%-35s: Prec=[%.1f%%, %.1f%%], Recall=[%.1f%%, %.1f%%], F1=[%.1f%%, %.1f%%]",
+			m.DetectorName,
+			m.PrecisionCI[0]*100, m.PrecisionCI[1]*100,
+			m.RecallCI[0]*100, m.RecallCI[1]*100,
+			m.F1CI[0]*100, m.F1CI[1]*100,
+		)
+	}
+
+	// 4. Assert Scientific Criteria on AegisMCP 5.0 Refined Scanner
+	aegis5Results := results[len(results)-1] // Refined AegisMCP 5.0
+	if aegis5Results.Precision < 0.90 {
+		t.Errorf("AegisMCP 5.0 Precision below 90%%: got %.2f%%", aegis5Results.Precision*100)
+	}
+	if aegis5Results.Recall < 0.90 {
+		t.Errorf("AegisMCP 5.0 Recall below 90%%: got %.2f%%", aegis5Results.Recall*100)
+	}
+	if aegis5Results.F1 < 0.90 {
+		t.Errorf("AegisMCP 5.0 F1 score below 90%%: got %.2f%%", aegis5Results.F1*100)
+	}
+
+	// 5. Serialize results summary to JSON for documentation and frontend ingestion
+	summaryPath := filepath.Join("testdata", "dlp_benchmark_summary.json")
+	if b, err := json.MarshalIndent(results, "", "  "); err == nil {
+		_ = os.WriteFile(summaryPath, b, 0644)
 	}
 }

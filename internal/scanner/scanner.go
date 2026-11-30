@@ -18,6 +18,7 @@ type DetectionType string
 
 const (
 	DetectionRegisteredSecret DetectionType = "REGISTERED_SECRET"
+	DetectionCanarySecret     DetectionType = "CANARY_SECRET_LEAKAGE"
 	DetectionKnownPattern     DetectionType = "KNOWN_CREDENTIAL_PATTERN"
 	DetectionHighEntropy      DetectionType = "HIGH_ENTROPY_TOKEN"
 	DetectionUnknown          DetectionType = "UNKNOWN_CONTENT"
@@ -46,6 +47,16 @@ var knownPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
 	// Slack tokens
 	regexp.MustCompile(`xox[baprs]-[A-Za-z0-9\-]+`),
+	// Stripe API Keys (Live, Test, Restricted)
+	regexp.MustCompile(`(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}`),
+	// Google Cloud API Keys
+	regexp.MustCompile(`AIzaSy[A-Za-z0-9_-]{33}`),
+	// GitLab Personal Access Tokens
+	regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
+	// SendGrid API Keys
+	regexp.MustCompile(`SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}`),
+	// Postman API Tokens
+	regexp.MustCompile(`PMAK-[A-Za-z0-9]{24}-[A-Za-z0-9]{28}`),
 	// Private key headers
 	regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`),
 	// Bearer authorization header values
@@ -105,21 +116,31 @@ func isBenign(token string) bool {
 
 // ---- Registered Secret Registry -------------------------------------------
 
+// CanaryLeakFinding describes a detected canary leakage in audited content.
+type CanaryLeakFinding struct {
+	Index   int    `json:"index"`
+	Snippet string `json:"snippet"`
+}
+
 // Registry holds exact byte representations of vault secrets for comparison.
 // Actual plaintext secret values are NEVER logged or returned.
 type Registry struct {
-	mu      sync.RWMutex
-	secrets [][]byte // exact bytes; never emitted as evidence
-	bytes   int
-	invalid bool
-	version uint64
+	mu       sync.RWMutex
+	secrets  [][]byte // exact bytes; never emitted as evidence
+	canaries map[string]struct{}
+	bytes    int
+	invalid  bool
+	version  uint64
 }
 
 // Register adds a secret's exact value to the bounded scan registry.
-// secretValue should be the raw vault secret â€” it is stored in memory only.
+// secretValue should be the raw vault secret — it is stored in memory only.
 func (r *Registry) Register(secretValue string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.canaries == nil {
+		r.canaries = make(map[string]struct{})
+	}
 	if secretValue == "" || len(secretValue) > 64*1024 {
 		r.invalid = true
 		return fmt.Errorf("scanner: invalid registered secret size")
@@ -139,24 +160,56 @@ func (r *Registry) Register(secretValue string) error {
 	return nil
 }
 
+// RegisterCanary enrolls a canary token into the registry for specialized leak auditing.
+func (r *Registry) RegisterCanary(canaryValue string) error {
+	if err := r.Register(canaryValue); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.canaries[canaryValue] = struct{}{}
+	return nil
+}
+
+// AuditCanaryLeakage scans an array of text snippets (such as logs, errors, tool outputs)
+// and returns any detected canary leakage.
+func (r *Registry) AuditCanaryLeakage(corpus []string) []CanaryLeakFinding {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var findings []CanaryLeakFinding
+	for i, item := range corpus {
+		for canary := range r.canaries {
+			if strings.Contains(item, canary) {
+				findings = append(findings, CanaryLeakFinding{
+					Index:   i,
+					Snippet: "[CANARY LEAK DETECTED]",
+				})
+				break
+			}
+		}
+	}
+	return findings
+}
+
 // matchesRegistered checks exact byte substrings without returning matched bytes.
-// Scan decisions inherently expose a detection oracle; no timing guarantee is
-// claimed for substring search. Work and registry memory are explicitly bounded.
-func (r *Registry) matchesRegistered(payload string, state *scanState) (bool, bool) {
+// Returns (matched bool, isCanary bool, complete bool).
+func (r *Registry) matchesRegistered(payload string, state *scanState) (bool, bool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.invalid || r.version != state.registryVersion {
-		return false, false
+		return false, false, false
 	}
 	for _, sec := range r.secrets {
 		if !state.charge(len(payload)) {
-			return false, false
+			return false, false, false
 		}
 		if strings.Contains(payload, string(sec)) {
-			return true, true
+			_, isCanary := r.canaries[string(sec)]
+			return true, isCanary, true
 		}
 	}
-	return false, true
+	return false, false, true
 }
 
 // ---- Scanner ---------------------------------------------------------------

@@ -39,15 +39,18 @@ type EnforcementPolicy struct {
 
 // EnforcementStatus reports the live state and mechanism of the OS enforcer.
 type EnforcementStatus struct {
-	Mode            EnforcementMode            `json:"mode"`
-	Active          bool                       `json:"active"`
-	OSMechanism     string                     `json:"os_mechanism"`
-	RulesActive     int                        `json:"rules_active"`
-	MonitoredPIDs   []int                      `json:"monitored_pids"`
-	Limitations     []string                   `json:"limitations"`
-	LastError       string                     `json:"last_error,omitempty"`
-	CheckedAt       time.Time                  `json:"checked_at"`
-	ProcessEntities map[int]identity.ProcessIdentity `json:"process_entities,omitempty"`
+	Mode                  EnforcementMode                  `json:"mode"`
+	Active                bool                             `json:"active"`
+	OSMechanism           string                           `json:"os_mechanism"`
+	SupervisionMechanism  string                           `json:"supervision_mechanism"`
+	FilteringMechanism    string                           `json:"filtering_mechanism"`
+	KernelFilteringActive bool                             `json:"kernel_filtering_active"`
+	RulesActive           int                              `json:"rules_active"`
+	MonitoredPIDs         []int                            `json:"monitored_pids"`
+	Limitations           []string                         `json:"limitations"`
+	LastError             string                           `json:"last_error,omitempty"`
+	CheckedAt             time.Time                        `json:"checked_at"`
+	ProcessEntities       map[int]identity.ProcessIdentity `json:"process_entities,omitempty"`
 }
 
 // NetworkEnforcer abstracts platform-specific network isolation mechanisms.

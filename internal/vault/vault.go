@@ -9,6 +9,8 @@
 package vault
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,7 +90,6 @@ func (v *Vault) AttachRegistry(registry *scanner.Registry) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	values := make([]string, 0, len(v.entries))
 	for alias, e := range v.entries {
 		value := ""
 		if v.memMode {
@@ -103,15 +104,87 @@ func (v *Vault) AttachRegistry(registry *scanner.Registry) error {
 		if len(value) == 0 || len(value) > 64<<10 {
 			return fmt.Errorf("vault: invalid startup credential value")
 		}
-		values = append(values, value)
-	}
-	for _, value := range values {
-		if err := registry.Register(value); err != nil {
-			return fmt.Errorf("vault: startup DLP enrollment failed")
+		if e.Provider == "canary" {
+			if err := registry.RegisterCanary(value); err != nil {
+				return fmt.Errorf("vault: startup canary DLP enrollment failed: %w", err)
+			}
+		} else {
+			if err := registry.Register(value); err != nil {
+				return fmt.Errorf("vault: startup DLP enrollment failed: %w", err)
+			}
 		}
 	}
 	v.registry = registry
 	return nil
+}
+
+// RegisterCanary generates a synthetic high-entropy canary secret in the vault
+// and immediately enrolls it into the DLP registry if attached.
+func (v *Vault) RegisterCanary(alias string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("vault: canary random generation failed: %w", err)
+	}
+	canaryValue := "aegis_canary_" + hex.EncodeToString(raw)
+
+	if alias == "" {
+		alias = "canary_" + hex.EncodeToString(raw[:8])
+	}
+	if !safeName(alias) {
+		return "", fmt.Errorf("vault: invalid canary alias %q", alias)
+	}
+
+	now := time.Now().UTC()
+	if v.memMode {
+		v.memSecrets[alias] = canaryValue
+		v.entries[alias] = &entry{
+			Alias:     alias,
+			Provider:  "canary",
+			Scope:     "audit.canary",
+			CreatedAt: now,
+		}
+	} else {
+		enc, err := dpapi.Encrypt([]byte(canaryValue))
+		if err != nil {
+			return "", fmt.Errorf("vault: canary encryption failed: %w", err)
+		}
+		v.entries[alias] = &entry{
+			Alias:        alias,
+			Provider:     "canary",
+			Scope:        "audit.canary",
+			CreatedAt:    now,
+			EncryptedB64: enc,
+		}
+		if err := v.save(); err != nil {
+			delete(v.entries, alias)
+			return "", err
+		}
+	}
+
+	if v.registry != nil {
+		if err := v.registry.RegisterCanary(canaryValue); err != nil {
+			return "", fmt.Errorf("vault: failed to enroll canary into DLP registry: %w", err)
+		}
+	}
+
+	return canaryValue, nil
+}
+
+// Canaries returns the list of active canary aliases.
+func (v *Vault) Canaries() []string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	var list []string
+	for alias, e := range v.entries {
+		if e.Provider == "canary" {
+			list = append(list, alias)
+		}
+	}
+	return list
 }
 
 // Set stores a credential securely.

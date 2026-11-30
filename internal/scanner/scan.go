@@ -80,9 +80,12 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 	if state.nodes > 4096 || !state.charge(len(payload)) {
 		return unknown("DLP inspection budget exceeded; payload rejected.")
 	}
-	if match, complete := s.registry.matchesRegistered(payload, state); !complete {
+	if match, isCanary, complete := s.registry.matchesRegistered(payload, state); !complete {
 		return unknown("DLP registry or inspection budget is unavailable.")
 	} else if match {
+		if isCanary {
+			return sensitive(DetectionCanarySecret, "Payload contains an injected canary secret (CANARY_LEAKAGE).")
+		}
 		return sensitive(DetectionRegisteredSecret, "Payload contains a value matching a registered vault secret.")
 	}
 	for _, pattern := range knownPatterns {
@@ -219,9 +222,12 @@ func (s *Scanner) scanBase64Candidate(candidate string, depth int, state *scanSt
 			return unknown("DLP cumulative decoded size limit exceeded.")
 		}
 		state.decoded -= len(decoded)
-		if match, complete := s.registry.matchesRegistered(string(decoded), state); !complete {
+		if match, isCanary, complete := s.registry.matchesRegistered(string(decoded), state); !complete {
 			return unknown("DLP registered-secret decoding budget exceeded.")
 		} else if match {
+			if isCanary {
+				return sensitive(DetectionCanarySecret, "Decoded payload contains an injected canary secret (CANARY_LEAKAGE).")
+			}
 			return sensitive(DetectionRegisteredSecret, "Decoded payload contains a registered vault secret.")
 		}
 		if utf8.Valid(decoded) && printableText(string(decoded)) {

@@ -10,7 +10,7 @@ import (
 )
 
 func TestStartupDetectsPreviouslyUnhashedFieldTampering(t *testing.T) {
-	for _, field := range []string{"policy_version", "redacted_reason", "approval_ref", "provenance_ref", "decision", "execution_mode", "latency_ms"} {
+	for _, field := range []string{"policy_version", "redacted_reason", "approval_ref", "provenance_ref", "decision", "execution_mode", "latency_ms", "protection_boundary"} {
 		t.Run(field, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "audit.db")
 			store, err := telemetry.Open(path)

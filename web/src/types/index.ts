@@ -15,6 +15,8 @@ export interface SecurityStatus {
   worker_isolation: string;
 }
 
+export type ProtectionBoundary = 'BOUNDARY_A_GATEWAY' | 'BOUNDARY_B_BROKER' | 'BOUNDARY_C_CONTAINER' | 'BOUNDARY_D_HOST';
+
 export interface SecurityEvent {
   id: number;
   timestamp: string;
@@ -36,6 +38,7 @@ export interface SecurityEvent {
   prev_hash: string;
   event_hash: string;
   allowed: boolean;
+  protection_boundary?: ProtectionBoundary;
 }
 
 export interface ApprovalChallenge {
