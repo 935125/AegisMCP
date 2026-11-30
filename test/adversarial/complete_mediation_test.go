@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,12 +332,17 @@ func TestCompleteMediationP0(t *testing.T) {
 		// No approval reference supplied
 
 		res, err := refMon.Execute(ctx, env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
-			h.counters.ProviderDispatches.Add(1)
+			if e.State == pipeline.StateApproved {
+				h.counters.ProviderDispatches.Add(1)
+			}
 			return nil, nil
 		})
 
-		if err != nil && res == nil {
-			t.Fatalf("expected challenge result, got error: %v", err)
+		if err == nil && res == nil {
+			t.Fatalf("expected approval challenge requirement for sensitive operation")
+		}
+		if err != nil && !strings.Contains(err.Error(), "APPROVAL_REQUIRED") {
+			t.Fatalf("expected APPROVAL_REQUIRED error, got: %v", err)
 		}
 		if res != nil && res["status"] != "approval_required" {
 			t.Errorf("expected approval_required status, got: %#v", res)

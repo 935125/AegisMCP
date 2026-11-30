@@ -1,10 +1,11 @@
-# AegisMCP 5.0 — Research Results & Experimental Validation
+# AegisMCP 6.0 — Research Results & Experimental Validation
 
 ## 1. Executive Summary
 
-AegisMCP 5.0 provides rigorous, reproducible empirical evidence across two foundational research investigations:
+AegisMCP 6.0 provides rigorous, reproducible empirical evidence across three foundational research investigations:
 1. **DLP Detector Evaluation (N=1,000 Stratified Corpus):** Quantitative evaluation of 5 detector architectures across Dev (300), Val (200), and frozen Held-Out (500) partitions under template-level separation.
 2. **Comparative Security Baseline Matrix (Architectures A–E):** Comparative evaluation across 8 distinct attack and legitimate workflow scenarios, demonstrating that only full capability authorization + DLP + Information Flow Control (IFC) + context taint + human approval prevents multi-stage exfiltration without false positives.
+3. **Executable Formal Model Checking:** Systematic state space exploration verifying 8 core safety properties across all reachable states with Alloy and TLA+ specifications.
 
 ---
 

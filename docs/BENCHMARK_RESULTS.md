@@ -1,4 +1,4 @@
-# AegisMCP 5.0 — Performance Benchmark Results
+# AegisMCP 6.0 — Performance Benchmark Results
 
 ## 1. Benchmark Environment & Experimental Setup
 

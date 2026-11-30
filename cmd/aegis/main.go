@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,8 +37,8 @@ import (
 	"github.com/intern_ali/aegismcp/web"
 )
 
-var version = "5.0.0"
-var sourceCommit = "377a9ef"
+var version = "6.0.0"
+var sourceCommit = "7de1e5f"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -65,26 +66,62 @@ func main() {
 	case "init":
 		runInit()
 		return
-	case "mcp":
-		if len(os.Args) >= 3 && os.Args[2] == "list" {
-			runMCPList()
-			return
+	case "up":
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := run(ctx, "daemon", os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "AegisMCP: %v\n", err)
+			os.Exit(1)
 		}
-		fmt.Fprintln(os.Stderr, "Usage: aegis mcp list")
+		return
+	case "down":
+		runDown()
+		return
+	case "mcp":
+		if len(os.Args) >= 3 {
+			switch os.Args[2] {
+			case "list":
+				runMCPList()
+				return
+			case "config":
+				runMCPConfig()
+				return
+			case "register":
+				runMCPRegister(os.Args[3:])
+				return
+			}
+		}
+		fmt.Fprintln(os.Stderr, "Usage: aegis mcp [list | config | register <name> <endpoint>]")
 		os.Exit(1)
 	case "policy":
-		if len(os.Args) >= 4 && os.Args[2] == "validate" {
-			runPolicyValidate(os.Args[3])
-			return
+		if len(os.Args) >= 3 {
+			switch os.Args[2] {
+			case "validate":
+				if len(os.Args) >= 4 {
+					runPolicyValidate(os.Args[3])
+					return
+				}
+			case "simulate":
+				if len(os.Args) >= 4 {
+					runPolicySimulate(os.Args[3:])
+					return
+				}
+			}
 		}
-		fmt.Fprintln(os.Stderr, "Usage: aegis policy validate <path-to-policy.yaml>")
+		fmt.Fprintln(os.Stderr, "Usage: aegis policy [validate <file> | simulate <file> <principal> <tool> <action> <resource>]")
 		os.Exit(1)
 	case "vault":
-		if len(os.Args) >= 3 && os.Args[2] == "list" {
-			runVaultList()
-			return
+		if len(os.Args) >= 3 {
+			switch os.Args[2] {
+			case "list":
+				runVaultList()
+				return
+			case "set":
+				runVaultSet(os.Args[3:])
+				return
+			}
 		}
-		fmt.Fprintln(os.Stderr, "Usage: aegis vault list")
+		fmt.Fprintln(os.Stderr, "Usage: aegis vault [list | set <alias> <provider> <scope> <secret>]")
 		os.Exit(1)
 	case "enforce":
 		enf := enforcer.NewWindowsEnforcer()
@@ -99,6 +136,17 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, "Usage: aegis audit export")
 		os.Exit(1)
+	case "demo":
+		fmt.Println("Running AegisMCP end-to-end integration demo...")
+		cfg, _ := config.Load("")
+		cfg.Demo.Enabled = true
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := daemon(ctx, cfg, isolation.DetectIsolation()); err != nil {
+			fmt.Fprintf(os.Stderr, "demo error: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	case "serve", "daemon":
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
@@ -419,6 +467,138 @@ func runAuditExport() {
 		fmt.Fprintf(os.Stderr, "audit export failed: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func runDown() {
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+	tokenBytes, err := os.ReadFile(filepath.Join(cfg.DataDir, "mgmt.token"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "daemon is not running or token file missing\n")
+		os.Exit(1)
+	}
+	targetURL := fmt.Sprintf("http://%s:%d/api/v1/shutdown", cfg.ManagementAddr, cfg.ManagementPort)
+	req, err := http.NewRequest("POST", targetURL, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "shutdown request error: %v\n", err)
+		os.Exit(1)
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tokenBytes)))
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to send shutdown signal: %v\n", err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	fmt.Println("AegisMCP daemon received shutdown signal and terminated gracefully.")
+}
+
+func runMCPConfig() {
+	exePath, err := os.Executable()
+	if err != nil {
+		exePath = "aegis.exe"
+	}
+	cfgSnippet := map[string]interface{}{
+		"mcpServers": map[string]interface{}{
+			"aegismcp": map[string]interface{}{
+				"command": exePath,
+				"args":    []string{"serve", "--transport", "stdio"},
+				"env":     map[string]string{},
+			},
+		},
+	}
+	data, _ := json.MarshalIndent(cfgSnippet, "", "  ")
+	fmt.Println(string(data))
+}
+
+func runMCPRegister(args []string) {
+	if len(args) < 2 {
+		fmt.Println("Usage: aegis mcp register <server-name> <executable-or-local> [capability] [workspace]")
+		os.Exit(1)
+	}
+	cfg, _ := config.Load("")
+	regPath := filepath.Join(cfg.DataDir, "mcp-servers.json")
+	reg, err := proxy.NewServerRegistry(regPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open registry: %v\n", err)
+		os.Exit(1)
+	}
+	name := args[0]
+	endpoint := args[1]
+	capID := "cap-" + name
+	ws := "workspace-default"
+	if len(args) >= 3 {
+		capID = args[2]
+	}
+	if len(args) >= 4 {
+		ws = args[3]
+	}
+	s := proxy.ServerRegistration{
+		ID:                   "srv-" + name,
+		Name:                 name,
+		ExecutableOrEndpoint: endpoint,
+		Transport:            proxy.TransportStdio,
+		Capability:            capID,
+		WorkspaceID:           ws,
+		IsolationRequirement: "cooperative",
+		ResourceLimits: proxy.ResourceLimits{
+			MaxMemoryBytes:   64 * 1024 * 1024,
+			MaxExecutionSecs: 30,
+			MaxPayloadBytes:  10 * 1024 * 1024,
+		},
+	}
+	if err := reg.Register(s); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to register server: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Successfully registered MCP server %q (capability: %s, workspace: %s)\n", name, capID, ws)
+}
+
+func runPolicySimulate(args []string) {
+	if len(args) < 5 {
+		fmt.Println("Usage: aegis policy simulate <policy.yaml> <principal> <tool> <action> <resource>")
+		os.Exit(1)
+	}
+	pf, err := policy.ParseFile(args[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid policy: %v\n", err)
+		os.Exit(1)
+	}
+	eng, err := policy.NewEngine(pf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policy engine error: %v\n", err)
+		os.Exit(1)
+	}
+	dec := eng.Evaluate(&policy.Request{
+		Principal: args[1],
+		Tool:      args[2],
+		Action:    args[3],
+		Resource:  args[4],
+	})
+	data, _ := json.MarshalIndent(dec, "", "  ")
+	fmt.Println(string(data))
+}
+
+func runVaultSet(args []string) {
+	if len(args) < 4 {
+		fmt.Println("Usage: aegis vault set <alias> <provider> <scope> <secret-value>")
+		os.Exit(1)
+	}
+	cfg, _ := config.Load("")
+	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open vault: %v\n", err)
+		os.Exit(1)
+	}
+	if err := v.Set(args[0], args[1], args[2], args[3]); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to store credential: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Credential alias %q stored securely via Windows DPAPI.\n", args[0])
 }
 
 func run(ctx context.Context, command string, args []string) error {

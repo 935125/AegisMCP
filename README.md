@@ -189,6 +189,7 @@ Additional limitations include incomplete detection of arbitrary secrets or sema
 Refer to [Threat model](docs/THREAT_MODEL.md), [Security boundaries](docs/SECURITY_BOUNDARIES.md), and [Implementation status](docs/IMPLEMENTATION_STATUS.md) before using AegisMCP to protect sensitive production workflows.
 Documentation
 - [System architecture](docs/ARCHITECTURE.md)
+- [Antigravity IDE integration](docs/ANTIGRAVITY_INTEGRATION.md)
 - [Threat model](docs/THREAT_MODEL.md)
 - [Security boundaries](docs/SECURITY_BOUNDARIES.md)
 - [Implementation status](docs/IMPLEMENTATION_STATUS.md)

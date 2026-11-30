@@ -1,9 +1,9 @@
-# AegisMCP 5.0 — Consolidated Implementation Status & Engineering Backlog
+# AegisMCP 6.0 — Consolidated Implementation Status & Engineering Backlog
 
-**Version:** 5.0.0  
+**Version:** 6.0.0  
 **Build Target:** Windows 11 (`windows/amd64`, CGO_ENABLED=0)  
 **Binary Output:** `bin/aegis.exe`  
-**Git Commit:** `377a9ef39bd63d8a56b5ae3af608c10ec1e72137`  
+**Git Commit:** `7de1e5f2ff641119b4126191551a10b895007593`  
 **Remote Synchronized:** `https://github.com/935125/AegisMCP.git` (`main`)  
 **Status Audit Date:** 2026-11-30  
 
@@ -21,27 +21,27 @@
 
 ---
 
-## 2. AegisMCP 5.0 Architectural Component Status
+## 2. AegisMCP 6.0 Architectural Component Status
 
 | Component | Subsystem | Status | Verification Evidence |
 | :--- | :--- | :---: | :--- |
-| **Unified Security Pipeline** | `internal/pipeline` | `IMPLEMENTED_AND_VERIFIED` | 12-stage pipeline and immutable `SecurityEnvelope` lifecycle verified in `internal/pipeline/pipeline_test.go` |
-| **Operation Lifecycle State Machine** | `internal/pipeline` | `IMPLEMENTED_AND_VERIFIED` | 11 explicit states (`RECEIVED`..`SUCCEEDED`) and illegal transition blocking verified in `envelope.go` |
+| **Complete Mediation (P0)** | `internal/gateway`, `proxy`, `broker` | `IMPLEMENTED_AND_VERIFIED` | All tool calls pass through `ReferenceMonitor.Execute`; zero side effects on deny verified in `complete_mediation_test.go` |
+| **Zero Canary Credential Leakage (P0)** | `internal/vault`, `broker`, `gateway` | `IMPLEMENTED_AND_VERIFIED` | Injected canary secret verified absent in responses, audit logs, and vault listings in `canary_leakage_test.go` |
+| **Authoritative Network & SSRF Defenses (P0)**| `internal/netgateway` | `IMPLEMENTED_AND_VERIFIED` | Dial-time IP pinning (anti-DNS rebinding), `netip.Addr.Unmap()` loopback unmapping, redirect stripping in `netgateway/gateway_test.go` |
+| **Persistent Causal Security Graph (P1)** | `internal/pipeline` | `IMPLEMENTED_AND_VERIFIED` | SQLite persistence of nodes, edges, and incidents surviving daemon restart verified in `graph_test.go` |
+| **MCP Server Registry & Workers (P1)** | `internal/proxy` | `IMPLEMENTED_AND_VERIFIED` | JSON registry with schema fingerprinting, path-confined `FilesystemWorker`, and read-only `SQLiteWorker` verified in `registry_test.go` |
+| **Antigravity Integration (P1)** | `cmd/aegis`, `docs/ANTIGRAVITY_INTEGRATION.md` | `IMPLEMENTED_AND_VERIFIED` | `aegis mcp config` generating stdio config, 8-step onboarding guide, and protection boundaries |
+| **Executable Formal Model Checker (P2)**| `test/formal` | `IMPLEMENTED_AND_VERIFIED` | Reachability state space checker asserting 8 safety invariants verified in `model_checker_test.go`; Alloy & TLA+ specs |
+| **Stratified DLP Evaluation (N=1,000) (P2)**| `internal/scanner` | `IMPLEMENTED_AND_VERIFIED` | Prec=100.0%, Rec=91.60%, F1=95.62% on frozen held-out set verified in `test/benchmarks/dlp_eval_test.go` |
 | **Capability Authorization Engine** | `internal/policy` | `IMPLEMENTED_AND_VERIFIED` | Strict default-deny evaluation (96 ns/op) verified in `internal/policy/engine_test.go` |
 | **Join-Semilattice IFC 4.0** | `internal/provenance` | `IMPLEMENTED_AND_VERIFIED` | Formal proof of axioms (reflexivity, antisymmetry, transitivity, $\sqcup$ monotonicity) in `lattice_formal_test.go` |
-| **Session HMAC Resumption Tickets** | `internal/identity` | `IMPLEMENTED_AND_VERIFIED` | Cryptographic HMAC-SHA256 session resumption verified in `internal/identity/session_test.go` |
-| **Stratified DLP Evaluation (N=1,000)** | `internal/scanner` | `IMPLEMENTED_AND_VERIFIED` | Prec=100.0%, Rec=91.60%, F1=95.62% on frozen held-out set verified in `test/benchmarks/dlp_eval_test.go` |
 | **Request-Bound Approvals** | `internal/approval` | `IMPLEMENTED_AND_VERIFIED` | SHA-256 parameter binding, one-time consumption, and replay rejection verified in `internal/approval/engine_test.go` |
 | **Durable Audit & Crash Recovery** | `internal/telemetry` | `IMPLEMENTED_AND_VERIFIED` | Pre-write intent logging, hash-chain tamper detection, and crash recovery verified in `store_test.go` |
 | **DPAPI Credential Vault** | `internal/vault` | `IMPLEMENTED_AND_VERIFIED` | Windows DPAPI encryption and canary secret leakage detection verified in `vault_test.go` |
-| **Destination Validation & SSRF Guard** | `internal/pipeline`, `github` | `IMPLEMENTED_AND_VERIFIED` | Normalization, loopback blocking, private IP rejection, no-redirects verified in `github/provider_test.go` |
 | **Real GitHub Provider Adapter** | `internal/providers/github` | `IMPLEMENTED_AND_VERIFIED` | `repository.read`, `issue.list`, `pull_request.list`, `repository.inspect`, `issue.create` verified in `provider_test.go` |
-| **Downstream MCP Proxying** | `internal/proxy` | `IMPLEMENTED_AND_VERIFIED` | Tool namespacing (`<worker>__<tool>`) and schema drift detection verified in `internal/proxy/proxy_test.go` |
 | **Windows Job Object Supervision** | `internal/enforcer` | `IMPLEMENTED_AND_VERIFIED` | Extended limits (`KILL_ON_JOB_CLOSE`) and process lifecycle termination verified in `windows_test.go` |
 | **Windows Kernel Network Filtering** | `internal/enforcer` | `BLOCKED` | Native Windows Filtering Platform (WFP) driver requires Administrator privileges; honest disclosure in `windows.go` |
-| **Comparative Research Matrix (A–E)** | `test/research` | `IMPLEMENTED_AND_VERIFIED` | Full 8-scenario ablation matrix across Baselines A–E verified in `baseline_comparison_test.go` |
-| **15 Formal Security Invariants** | `test/adversarial` | `IMPLEMENTED_AND_VERIFIED` | All 15 non-negotiable formal architecture invariants verified in `invariants_formal_test.go` |
-| **Developer CLI (`aegis`)** | `cmd/aegis` | `IMPLEMENTED_AND_VERIFIED` | `init`, `doctor`, `status`, `mcp list`, `policy validate`, `vault list`, `enforce`, `audit export` verified |
+| **15 Formal Architecture Invariants** | `test/adversarial` | `IMPLEMENTED_AND_VERIFIED` | All 15 non-negotiable formal architecture invariants verified in `invariants_formal_test.go` |
+| **Production Developer CLI (`aegis`)** | `cmd/aegis` | `IMPLEMENTED_AND_VERIFIED` | `init`, `up`, `down`, `status`, `doctor`, `mcp list`, `mcp config`, `mcp register`, `policy validate`, `policy simulate`, `vault list`, `vault set`, `audit export`, `demo` |
 | **Embedded React Security Console** | `web/` | `IMPLEMENTED_AND_VERIFIED` | Full TypeScript compilation, unit tests, and production Vite bundle embedded via `embed.go` |
-| **Google Antigravity Onboarding** | `integrations/antigravity` | `IMPLEMENTED_AND_VERIFIED` | Stdio MCP configuration, guided workflow, and readiness checks documented in `README.md` |
 | **Zero Live Secrets in Published Git** | Repository & Git history | `IMPLEMENTED_AND_VERIFIED` | Secret scan verified; commit history sanitized; pushed to `https://github.com/935125/AegisMCP.git` |

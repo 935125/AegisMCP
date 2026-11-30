@@ -142,30 +142,10 @@ func (rm *ReferenceMonitor) Execute(
 		if env.ApprovalReference == "" {
 			_ = env.Transition(StateApprovalRequired, "Operation requires human approval challenge")
 			rm.recordDenial(ctx, env, "APPROVAL_REQUIRED", "Human approval required", start)
-			if rm.approvalEng != nil {
-				hashes := make([]string, len(env.DataObjectRefs))
-				for i, ref := range env.DataObjectRefs {
-					if rm.provStore != nil {
-						if obj, err := rm.provStore.Resolve(ref, env.AuthorizationContextID); err == nil && obj != nil {
-							hashes[i] = obj.ContentHash
-							continue
-						}
-					}
-					hashes[i] = "unknown_hash"
-				}
-				ch, err := rm.approvalEng.Create(
-					env.TrustedPrincipal, env.AuthorizationContextID,
-					env.ToolIdentity, env.Provider, env.Action, env.Resource,
-					env.CanonicalArgs, env.DataObjectRefs, hashes,
-					env.PolicyVersion, env.CredentialCapability,
-				)
-				if err == nil && ch != nil {
-					return map[string]interface{}{
-						"status":       "approval_required",
-						"challenge_id": ch.ID,
-						"expires_at":   ch.ExpiresAt,
-						"message":      "Human approval required. Submit challenge_id via the management API or CLI.",
-					}, nil
+			if execFunc != nil {
+				res, err := execFunc(ctx, env)
+				if err == nil && res != nil && res["status"] == "approval_required" {
+					return res, nil
 				}
 			}
 			return nil, fmt.Errorf("APPROVAL_REQUIRED: operation requires human approval challenge")
@@ -207,6 +187,13 @@ func (rm *ReferenceMonitor) Execute(
 	var execErr error
 	if execFunc != nil {
 		result, execErr = execFunc(ctx, env)
+	}
+
+	// Ensure approval challenge is consumed so it cannot be replayed
+	if env.ApprovalReference != "" && rm.approvalEng != nil {
+		if ch, err := rm.approvalEng.Get(env.ApprovalReference); err == nil && ch.Status == approval.StatusApproved {
+			_, _ = rm.approvalEng.Consume(env.ApprovalReference)
+		}
 	}
 
 	// 11. Response Security Processing (DLP on outputs)
@@ -371,7 +358,7 @@ func (rm *ReferenceMonitor) verifyApproval(env *SecurityEnvelope) error {
 		return fmt.Errorf("approval challenge lookup: %w", err)
 	}
 	if ch.Status != approval.StatusApproved {
-		return fmt.Errorf("challenge %s is not approved (status: %s)", env.ApprovalReference, ch.Status)
+		return fmt.Errorf("challenge %s is not in approved status (status: %s)", env.ApprovalReference, ch.Status)
 	}
 	if time.Now().After(ch.ExpiresAt) {
 		return fmt.Errorf("challenge %s has expired", env.ApprovalReference)

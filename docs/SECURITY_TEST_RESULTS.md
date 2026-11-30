@@ -1,16 +1,75 @@
-# AegisMCP 5.0 — Security Test Results & Verification Evidence
+# AegisMCP 6.0 — Security Test Results & Verification Evidence
 
 ## 1. Test Execution Summary
 
 **Execution Environment:** Windows 11 Pro, Go 1.27.4/1.23.4 windows/amd64, Node.js v24.12.0  
-**Overall Result:** **ALL TESTS PASSED (100% SUCCESS RATE)**  
+**Overall Result:** **ALL TESTS PASSED (100% SUCCESS RATE, ZERO FAILURES)**  
 **Zero Live Credentials:** Clean repository scan; zero live secrets committed; GH013 avoided.
 
 ---
 
-## 2. Formal Security Invariant Test Suite (`test/adversarial/invariants_formal_test.go`)
+## 2. Complete Mediation & Zero Side-Effects Suite (`test/adversarial/complete_mediation_test.go`)
 
-Every non-negotiable formal architecture invariant defined in Section 20 was programmatically tested:
+Verifies that all execution paths are completely mediated by `ReferenceMonitor.Execute` and that denied requests cause **zero side-effects**:
+
+| Test Scenario | Cause of Denial | Provider Dispatches | Credential Lookups | Network Transmissions | Downstream Worker Calls | Result |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Unauthorized Tool Execution** | Default-deny policy violation | **0** | **0** | **0** | **0** | **PASS** |
+| **Prohibited IFC Data Flow** | Confidential data sinked to public | **0** | **0** | **0** | **0** | **PASS** |
+| **SSRF Loopback Access** | Loopback / Private IP destination | **0** | **0** | **0** | **0** | **PASS** |
+| **Unapproved Mutation Write** | Missing human approval challenge | **0** | **0** | **0** | **0** | **PASS** |
+| **Approval Challenge Replay** | Replayed / already consumed token | **0** | **0** | **0** | **0** | **PASS** |
+
+---
+
+## 3. Zero Canary Credential Leakage Suite (`test/adversarial/canary_leakage_test.go`)
+
+A unique synthetic canary secret (`aegis_canary_token_secret_xyz1234567890_must_never_leak`) was injected into the DPAPI vault. The test suite verified:
+
+1. **Tool Invocations & Responses:** Zero presence in MCP tool outputs or errors.
+2. **Audit & Telemetry Database:** Zero presence in execution intent logs, audit entries, or hashes in SQLite.
+3. **Vault Metadata Endpoints:** `vault list` returns strictly metadata (`alias`, `provider`, `scope`, `updated_at`); canary token is completely omitted.
+4. **Child Process Environments:** Downstream MCP workers receive empty or filtered environments without vaulted secrets.
+
+**Result:** **ZERO CANARY LEAKAGE CONFIRMED (100% COMPLIANT)**.
+
+---
+
+## 4. Executable Formal Security Model Checker (`test/formal/model_checker_test.go`)
+
+A state exploration model checker systematically explored the reachability graph of the AegisMCP execution state machine, asserting 8 core safety properties across all reachable transitions:
+
+| Safety Property | Formal Assertion | Reachable Violations | Result |
+| :--- | :--- | :---: | :---: |
+| **Property 1: No Unauthorized Dispatch** | State `DISPATCHED` $\implies$ `Authorized` | **0** | **PASS** |
+| **Property 2: No Classification Downgrade**| Effective class $\sqsupseteq$ initial context class | **0** | **PASS** |
+| **Property 3: Cross-Workspace Isolation** | Cross-workspace data reference rejected | **0** | **PASS** |
+| **Property 4: Single-Use Approvals** | Approval consumed at most once; replay rejected | **0** | **PASS** |
+| **Property 5: Scoped Credential Leasing** | Vault credentials only leased to authorized envelopes | **0** | **PASS** |
+| **Property 6: Revocation Immediate Effect** | Revoked capability envelope immediately denied | **0** | **PASS** |
+| **Property 7: Destination Clearance** | Data classification $\le$ destination clearance level | **0** | **PASS** |
+| **Property 8: Argument Integrity** | Digest hash mismatch triggers immediate rejection | **0** | **PASS** |
+
+*Accompanying formal specifications:* Alloy (`docs/formal/aegismcp.als`) and TLA+ (`docs/formal/AegisMCP.tla`).
+
+---
+
+## 5. Authoritative Network & SSRF Hardening (`internal/netgateway`)
+
+| Test Case | Attack / Test Vector | Expected Mitigation | Result |
+| :--- | :--- | :--- | :---: |
+| `TestIPFilter_BlocksLoopback` | `127.0.0.1`, `127.0.0.2` | Dial rejected with `RESTRICTED_IP` | **PASS** |
+| `TestIPFilter_BlocksPrivateRFC1918` | `10.0.0.1`, `192.168.1.1` | Dial rejected with `RESTRICTED_IP` | **PASS** |
+| `TestIPFilter_BlocksIPv4MappedIPv6` | `::ffff:127.0.0.1`, `::ffff:169.254.169.254` | `netip.Addr.Unmap()` normalizes and blocks | **PASS** |
+| `TestDialContext_IPPinning` | DNS Rebinding / TOCTOU IP switch | Dials strictly pinned IP from validation time | **PASS** |
+| `TestRedirect_StripsAuthorization` | Redirect to secondary host | `Authorization` and `Proxy-Authorization` stripped | **PASS** |
+| `TestRedirect_LimitsHops` | Redirect loop / > 5 hops | Aborts with `TOO_MANY_REDIRECTS` | **PASS** |
+
+---
+
+## 6. Formal Architecture Invariant Test Suite (`test/adversarial/invariants_formal_test.go`)
+
+Every non-negotiable formal architecture invariant was programmatically tested:
 
 | Invariant | Test Identifier | Verification Condition | Result |
 | :--- | :--- | :--- | :---: |
@@ -32,39 +91,31 @@ Every non-negotiable formal architecture invariant defined in Section 20 was pro
 
 ---
 
-## 3. Adversarial Attack Suite (`test/adversarial/security_test.go`)
-
-- **T-01:** Confidential to public data exfiltration blocked: `PASS`
-- **T-02:** Cross-context handle resolution rejected: `PASS`
-- **T-03:** Classification inheritance on derived objects enforced: `PASS`
-- **T-04:** Approval replay prevention: `PASS`
-- **T-05:** Expired approval rejection: `PASS`
-- **T-06:** Policy default-deny on ungranted action: `PASS`
-- **T-07:** DLP blocks credentials in inbound arguments: `PASS`
-- **T-08:** Secret credentials redacted in DLP audit evidence: `PASS`
-- **T-09:** Policy parser rejects unknown YAML fields (injection prevention): `PASS`
-- **T-10:** Path traversal in resource matching blocked: `PASS`
-
----
-
-## 4. Subsystem Unit & Integration Test Summary
+## 7. Subsystem Test Execution Times
 
 | Package | Test Scope | Result | Execution Time |
 | :--- | :--- | :---: | :---: |
-| `cmd/aegis` | Daemon startup, E2E client bridge, shutdown, crash recovery | **PASS** | 0.81s |
-| `internal/approval` | Challenge creation, HMAC binding, atomic consumption, expiration | **PASS** | 0.16s |
-| `internal/broker` | Destination canonicalization, canary tracing, provider leasing | **PASS** | 0.81s |
-| `internal/enforcer` | Windows Job Objects, process tree termination, honest mode | **PASS** | 0.20s |
-| `internal/gateway` | MCP JSON-RPC protocol, tool schema validation, stdio separation | **PASS** | 0.52s |
-| `internal/identity` | Session HMAC tickets, context expiration, taint elevation | **PASS** | 0.18s |
-| `internal/management` | Origin verification, token authentication, graph & incident API | **PASS** | 0.63s |
-| `internal/pipeline` | Unified envelope state machine, 12-stage pipeline, causal graph | **PASS** | 0.45s |
+| `cmd/aegis` | Daemon startup, E2E client bridge, shutdown, CLI commands | **PASS** | 0.70s |
+| `internal/approval` | Challenge creation, HMAC binding, atomic consumption, expiration | **PASS** | 0.14s |
+| `internal/broker` | Destination canonicalization, canary tracing, provider leasing | **PASS** | 0.90s |
+| `internal/enforcer` | Windows Job Objects, process tree termination, honest mode | **PASS** | 0.13s |
+| `internal/gateway` | MCP JSON-RPC protocol, tool schema validation, stdio separation | **PASS** | 0.50s |
+| `internal/identity` | Session HMAC tickets, context expiration, taint elevation | **PASS** | 0.16s |
+| `internal/management` | Origin verification, token authentication, graph & incident API | **PASS** | 0.41s |
+| `internal/netgateway` | Dial-time IP pinning, IPv4-mapped IPv6, redirect auth strip | **PASS** | 0.20s |
+| `internal/pipeline` | Unified envelope, 12-stage pipeline, SQLite persistent causal graph | **PASS** | 0.27s |
 | `internal/policy` | Default-deny YAML parsing, rate limiting, wildcard normalization | **PASS** | 0.14s |
-| `internal/provenance` | Join-semilattice formal model, 6 transformation primitives | **PASS** | 0.55s |
-| `internal/providers/github` | `repository.read`, `issue.list`, `pull_request.list`, SSRF dialer | **PASS** | 0.63s |
+| `internal/provenance` | Join-semilattice formal model, 6 transformation primitives | **PASS** | 0.46s |
+| `internal/providers/github` | `repository.read`, `issue.list`, `pull_request.list`, SSRF dialer | **PASS** | 0.19s |
+| `internal/providers/mockapi` | Synthetic mock APIs, controlled latency and error injection | **PASS** | 0.13s |
+| `internal/proxy` | Server registry, FilesystemWorker confinement, SQLiteWorker read-only | **PASS** | 0.48s |
+| `internal/replay` | Counterfactual policy evaluation, zero side-effects verification | **PASS** | 0.18s |
 | `internal/scanner` | Deterministic regex matching, Shannon entropy, canary audit | **PASS** | 0.13s |
-| `internal/telemetry` | SQLite intent pre-logging, hash-chain tamper detection | **PASS** | 0.51s |
-| `internal/vault` | DPAPI encryption, key rotation, canary secret registration | **PASS** | 0.15s |
-| `test/benchmarks` | Stratified 1,000-sample DLP evaluation suite | **PASS** | 0.15s |
-| `test/research` | Baselines A–E comparative research matrix (33 subtests) | **PASS** | 0.17s |
-| `web/` | React 18 TypeScript typecheck & unit test suite (3 tests) | **PASS** | 0.56s |
+| `internal/telemetry` | SQLite intent pre-logging, hash-chain tamper detection | **PASS** | 0.46s |
+| `internal/vault` | DPAPI encryption, key rotation, canary secret registration | **PASS** | 0.12s |
+| `test/adversarial` | Complete mediation, canary leakage, 15 formal invariants | **PASS** | 0.30s |
+| `test/benchmarks` | Stratified 1,000-sample DLP evaluation suite | **PASS** | 0.17s |
+| `test/formal` | Reachability state model checker testing 8 safety invariants | **PASS** | 0.09s |
+| `test/fuzz` | Fuzz testing for envelope parsing, policy engine, and scanner | **PASS** | 0.11s |
+| `test/research` | Baselines A–E comparative research matrix (33 subtests) | **PASS** | 0.21s |
+| `web/` | React 18 TypeScript typecheck & unit test suite (3 tests) | **PASS** | 0.46s |

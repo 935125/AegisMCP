@@ -2,7 +2,7 @@
 param(
     [string]$GoPath = "",
     [string]$OutputDir = "",
-    [string]$Version = "5.0.0",
+    [string]$Version = "6.0.0",
     [switch]$SkipFrontend
 )
 $ErrorActionPreference = "Stop"
