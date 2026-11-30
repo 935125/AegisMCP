@@ -1,11 +1,14 @@
 package pipeline
 
 import (
+	"database/sql"
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/identity"
+	_ "modernc.org/sqlite"
 )
 
 func TestSecurityGraphRecordingAndIncidentReconstruction(t *testing.T) {
@@ -57,5 +60,61 @@ func TestSecurityGraphRecordingAndIncidentReconstruction(t *testing.T) {
 	}
 	if incident.RequestTransmitted {
 		t.Errorf("expected RequestTransmitted to be false (blocked before dispatch)")
+	}
+}
+
+func TestSecurityGraphSQLitePersistenceAndRestartRecovery(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test_graph.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	graph1 := NewSecurityGraph(1000)
+	if err := graph1.AttachStore(db); err != nil {
+		t.Fatalf("AttachStore failed: %v", err)
+	}
+
+	env := NewEnvelope(
+		"op-persist-1", "corr-p-1",
+		"developer", "agent-persist", "", "workspace-persist", "ctx-persist",
+		identity.ClassConfidential,
+		"aegis_publish_issue", "github", "issue.create", "demo/repo", "POST",
+		json.RawMessage(`{"title":"test-persist"}`),
+		time.Now().Add(10*time.Second),
+	)
+	env.SetDestination("https://api.github.com/repos/demo/repo/issues")
+	env.DataObjectRefs = []string{"data_vault_secret"}
+	_ = env.Transition(StateDenied, "DLP blocked leak attempt")
+
+	graph1.RecordOperation(env, "DLP_VIOLATION", "DLP blocked leak attempt", false, false)
+
+	// Wait briefly for non-blocking async sqlite write to complete
+	time.Sleep(50 * time.Millisecond)
+
+	// Simulate daemon restart: create brand-new graph2 and attach the same db
+	graph2 := NewSecurityGraph(1000)
+	if err := graph2.AttachStore(db); err != nil {
+		t.Fatalf("AttachStore graph2 failed: %v", err)
+	}
+
+	nodes, edges := graph2.Query(100)
+	if len(nodes) < 5 {
+		t.Fatalf("expected recovered nodes >= 5, got %d", len(nodes))
+	}
+	if len(edges) < 4 {
+		t.Fatalf("expected recovered edges >= 4, got %d", len(edges))
+	}
+
+	incident, ok := graph2.GetIncident("op-persist-1")
+	if !ok {
+		t.Fatalf("expected incident op-persist-1 to be recovered from SQLite")
+	}
+	if incident.OriginalDataSource != "data_vault_secret" {
+		t.Errorf("expected original data source data_vault_secret, got %s", incident.OriginalDataSource)
+	}
+	if incident.Explanation != "DLP blocked leak attempt" {
+		t.Errorf("expected explanation 'DLP blocked leak attempt', got %s", incident.Explanation)
 	}
 }

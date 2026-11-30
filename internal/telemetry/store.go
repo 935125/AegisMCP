@@ -543,6 +543,9 @@ func (s *Store) Unsubscribe(ch chan<- *Event) {
 }
 
 // Close closes the underlying database connection.
+// DB returns the underlying SQLite connection for shared schema access.
+func (s *Store) DB() *sql.DB { return s.db }
+
 func (s *Store) Close() error { return s.db.Close() }
 
 // ExportRedactedJSON queries up to limit audit events and writes them as formatted JSON to w.

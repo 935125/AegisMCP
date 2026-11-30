@@ -84,14 +84,41 @@ func New(
 		return nil, fmt.Errorf("netgateway: cert manager init: %w", err)
 	}
 
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("netgateway dialer: invalid addr %q: %w", addr, err)
+			}
+			// Pin resolved IP address at dial time to prevent TOCTOU DNS rebinding
+			ips, err := net.DefaultResolver.LookupHost(ctx, host)
+			if err != nil {
+				return nil, fmt.Errorf("netgateway dialer: DNS resolution failed for %q: %w", host, err)
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("netgateway dialer: no destination addresses for %q", host)
+			}
+			var pinnedIP string
+			for _, ipStr := range ips {
+				ip := net.ParseIP(ipStr)
+				if ip == nil || (cfg.BlockPrivateIPs && IsPrivateOrRestrictedIP(ip)) {
+					return nil, fmt.Errorf("netgateway dialer: destination IP %s is restricted (SSRF protection)", ipStr)
+				}
+				if pinnedIP == "" {
+					pinnedIP = ipStr
+				}
+			}
+			return baseDialer.DialContext(ctx, network, net.JoinHostPort(pinnedIP, port))
+		},
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -105,9 +132,13 @@ func New(
 		Transport: transport,
 		Timeout:   cfg.RequestTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
 			}
+			// Strip sensitive credential headers on redirects to prevent leakage
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+
 			// Revalidate redirect destination against allowlist and private network filters
 			if cfg.BlockPrivateIPs {
 				if _, err := ValidateDestinationIP(req.URL.Host); err != nil {

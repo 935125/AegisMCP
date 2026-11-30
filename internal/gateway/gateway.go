@@ -33,6 +33,7 @@ import (
 	"github.com/intern_ali/aegismcp/internal/broker"
 	"github.com/intern_ali/aegismcp/internal/config"
 	"github.com/intern_ali/aegismcp/internal/identity"
+	"github.com/intern_ali/aegismcp/internal/pipeline"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
 	"github.com/intern_ali/aegismcp/internal/providers/mockapi"
@@ -99,9 +100,11 @@ type Gateway struct {
 	dlpScanner  *scanner.Scanner
 	approvalEng *approval.Engine
 	broker      *broker.Broker
-	audit       *telemetry.Store
-	proxyMgr    *proxy.Manager
-	connCtx     *identity.AuthorizationContext
+	audit         *telemetry.Store
+	proxyMgr      *proxy.Manager
+	refMonitor    *pipeline.ReferenceMonitor
+	securityGraph *pipeline.SecurityGraph
+	connCtx       *identity.AuthorizationContext
 	maxPayload  int64
 	initialized bool
 	ready       bool
@@ -137,24 +140,44 @@ func New(
 	if max <= 0 {
 		max = 1 * 1024 * 1024
 	}
+	var graph *pipeline.SecurityGraph
+	if audit != nil && audit.DB() != nil {
+		graph = pipeline.NewSecurityGraph(5000)
+		_ = graph.AttachStore(audit.DB())
+	}
+	refMon := pipeline.NewReferenceMonitor(resolver, pol, prov, scan, appr, brk, audit)
+	if graph != nil {
+		refMon.SetSecurityGraph(graph)
+	}
 	return &Gateway{
-		cfg:         cfg,
-		resolver:    resolver,
-		policyEng:   pol,
-		provStore:   prov,
-		dlpScanner:  scan,
-		approvalEng: appr,
-		broker:      brk,
-		audit:       audit,
-		proxyMgr:    proxyMgr,
-		maxPayload:  max,
-		executionMu: &sync.Mutex{},
-		pending:     make(map[string]context.CancelFunc),
-		slots:       make(chan struct{}, 16),
-		in:          bufio.NewReader(os.Stdin),
-		out:         bufio.NewWriter(os.Stdout),
+		cfg:           cfg,
+		resolver:      resolver,
+		policyEng:     pol,
+		provStore:     prov,
+		dlpScanner:    scan,
+		approvalEng:   appr,
+		broker:        brk,
+		audit:         audit,
+		proxyMgr:      proxyMgr,
+		refMonitor:    refMon,
+		securityGraph: graph,
+		maxPayload:    max,
+		executionMu:   &sync.Mutex{},
+		pending:       make(map[string]context.CancelFunc),
+		slots:         make(chan struct{}, 16),
+		in:            bufio.NewReader(os.Stdin),
+		out:           bufio.NewWriter(os.Stdout),
 	}
 }
+
+// SetReferenceMonitor overrides or sets the unified reference monitor.
+func (g *Gateway) SetReferenceMonitor(rm *pipeline.ReferenceMonitor) { g.refMonitor = rm }
+
+// ReferenceMonitor returns the active unified reference monitor.
+func (g *Gateway) ReferenceMonitor() *pipeline.ReferenceMonitor { return g.refMonitor }
+
+// SecurityGraph returns the causal security graph attached to the gateway.
+func (g *Gateway) SecurityGraph() *pipeline.SecurityGraph { return g.securityGraph }
 
 // Run is the main MCP stdio event loop.
 func (g *Gateway) Run(ctx context.Context) (retErr error) {
@@ -442,7 +465,7 @@ func (g *Gateway) handleToolsCall(ctx context.Context, req *jsonRPCRequest) {
 	g.writeToolResult(req.ID, result, false)
 }
 
-// callTool routes a validated tool call through the security pipeline.
+// callTool routes a validated tool call through the unified security pipeline.
 func (g *Gateway) callTool(
 	ctx context.Context,
 	authCtx *identity.AuthorizationContext,
@@ -450,64 +473,111 @@ func (g *Gateway) callTool(
 	args json.RawMessage,
 	start time.Time,
 ) (map[string]interface{}, error) {
-	// 1. Check for namespaced downstream tool (<worker>__<tool>)
+	opID := fmt.Sprintf("op_%d_%s", time.Now().UnixNano(), toolName)
+	var provider, action, resource string
+	var dest string
+	var handles []string
+	var approvalRef string
+
 	if strings.Contains(toolName, "__") {
 		parts := strings.SplitN(toolName, "__", 2)
-		workerName := parts[0]
-		targetTool := parts[1]
-
-		decReq := &policy.Request{
-			Principal: authCtx.Principal.ID,
-			ContextID: authCtx.ID,
-			Tool:      toolName,
-			Provider:  workerName,
-			Action:    targetTool,
-			Resource:  workerName + "/*",
+		provider = parts[0]
+		action = parts[1]
+		resource = parts[0] + "/*"
+	} else {
+		switch toolName {
+		case "aegis_security_status":
+			provider = "aegis"
+			action = "status.read"
+			resource = "*"
+		case "aegis_list_capabilities":
+			provider = "aegis"
+			action = "capabilities.list"
+			resource = "*"
+		case "aegis_explain_block":
+			provider = "aegis"
+			action = "explain.block"
+			resource = "*"
+		case "aegis_audit_query":
+			provider = "aegis"
+			action = "audit.query"
+			resource = "*"
+		case "aegis_read_document":
+			provider = "mockapi"
+			action = "document.read"
+			resource = "demo/managed-document"
+		case "aegis_transform_document":
+			provider = "mockapi"
+			action = "document.transform"
+			resource = "demo/managed-transform"
+			var input struct {
+				Handles []string `json:"handles"`
+			}
+			_ = json.Unmarshal(args, &input)
+			handles = input.Handles
+		case "aegis_publish_issue":
+			provider = "mockapi"
+			action = "issue.create"
+			var a publishArgs
+			_ = json.Unmarshal(args, &a)
+			resource = a.Destination
+			if strings.HasPrefix(a.Destination, "http://") || strings.HasPrefix(a.Destination, "https://") {
+				dest = a.Destination
+			}
+			if a.Handle != "" {
+				handles = []string{a.Handle}
+			}
+			approvalRef = a.ChallengeID
+		default:
+			return nil, fmt.Errorf("tool %q not found", toolName)
 		}
-		dec := g.policyEng.Preview(decReq)
-		if err := g.recordDecision(ctx, authCtx, toolName, targetTool, workerName+"/*", dec, start); err != nil {
-			return nil, err
-		}
-		if !dec.Allowed {
-			return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
-		}
-
-		if g.proxyMgr == nil {
-			return nil, fmt.Errorf("downstream proxy manager not configured")
-		}
-		return g.proxyMgr.Forward(ctx, workerName, targetTool, args, authCtx, dec.PolicyVersion, identity.ClassInternal)
 	}
 
-	// 2. Built-in security tools
-	if toolName != "aegis_read_document" && toolName != "aegis_publish_issue" && toolName != "aegis_transform_document" {
-		actions := map[string]string{"aegis_security_status": "status.read", "aegis_list_capabilities": "capabilities.list", "aegis_explain_block": "explain.block", "aegis_audit_query": "audit.query"}
-		action, ok := actions[toolName]
-		if !ok {
-			return nil, fmt.Errorf("unknown tool")
-		}
-		dec := g.policyEng.Evaluate(&policy.Request{Principal: authCtx.Principal.ID, ContextID: authCtx.ID, Tool: toolName, Provider: "aegis", Action: action, Resource: "*"})
-		if !dec.Allowed {
-			return nil, fmt.Errorf("authorization denied (%s)", dec.Code)
-		}
+	env := pipeline.NewEnvelope(
+		opID, authCtx.ID,
+		authCtx.Principal.ID, "agent-"+authCtx.Principal.ID, "", "workspace-default", authCtx.ID,
+		authCtx.GetTaintClassification(),
+		toolName, provider, action, resource, "CALL",
+		args, authCtx.ExpiresAt,
+	)
+	env.DataObjectRefs = handles
+	if dest != "" {
+		env.SetDestination(dest)
 	}
-	switch toolName {
-	case "aegis_security_status":
-		return g.toolSecurityStatus(ctx, authCtx)
-	case "aegis_list_capabilities":
-		return g.toolListCapabilities(ctx, authCtx)
-	case "aegis_read_document":
-		return g.toolReadDocument(ctx, authCtx, args, start)
-	case "aegis_transform_document":
-		return g.toolTransformDocument(ctx, authCtx, args, start)
-	case "aegis_publish_issue":
-		return g.toolPublishIssue(ctx, authCtx, args, start)
-	case "aegis_explain_block":
-		return g.toolExplainBlock(ctx, authCtx, args)
-	case "aegis_audit_query":
-		return g.toolAuditQuery(ctx, authCtx, args)
-	default:
-		return nil, fmt.Errorf("tool %q not found", toolName)
+	env.ApprovalReference = approvalRef
+
+	if g.refMonitor == nil {
+		return nil, fmt.Errorf("reference monitor not initialized")
 	}
+
+	return g.refMonitor.Execute(ctx, env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
+		if strings.Contains(toolName, "__") {
+			parts := strings.SplitN(toolName, "__", 2)
+			if g.proxyMgr == nil {
+				return nil, fmt.Errorf("downstream proxy manager not configured")
+			}
+			return g.proxyMgr.Forward(ctx, parts[0], parts[1], e.CanonicalArgs, authCtx, e.PolicyVersion, identity.ClassInternal)
+		}
+
+		switch toolName {
+		case "aegis_security_status":
+			return g.toolSecurityStatus(ctx, authCtx)
+		case "aegis_list_capabilities":
+			return g.toolListCapabilities(ctx, authCtx)
+		case "aegis_read_document":
+			return g.toolReadDocument(ctx, authCtx, e.CanonicalArgs, start)
+		case "aegis_transform_document":
+			return g.toolTransformDocument(ctx, authCtx, e.CanonicalArgs, start)
+		case "aegis_publish_issue":
+			return g.toolPublishIssue(ctx, authCtx, e.CanonicalArgs, start)
+		case "aegis_explain_block":
+			return g.toolExplainBlock(ctx, authCtx, e.CanonicalArgs)
+		case "aegis_audit_query":
+			return g.toolAuditQuery(ctx, authCtx, e.CanonicalArgs)
+		default:
+			return nil, fmt.Errorf("tool %q not found", toolName)
+		}
+	})
 }
 
 func (g *Gateway) toolTransformDocument(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage, start time.Time) (map[string]interface{}, error) {

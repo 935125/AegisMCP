@@ -30,6 +30,7 @@ type ReferenceMonitor struct {
 	approvalEng *approval.Engine
 	broker      *broker.Broker
 	audit       *telemetry.Store
+	graph       *SecurityGraph
 	mu          sync.Mutex
 }
 
@@ -52,6 +53,20 @@ func NewReferenceMonitor(
 		broker:      broker,
 		audit:       audit,
 	}
+}
+
+// SetSecurityGraph attaches the causal security graph to the reference monitor.
+func (rm *ReferenceMonitor) SetSecurityGraph(g *SecurityGraph) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	rm.graph = g
+}
+
+// SecurityGraph returns the attached causal security graph.
+func (rm *ReferenceMonitor) SecurityGraph() *SecurityGraph {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	return rm.graph
 }
 
 // Execute processes a SecurityEnvelope through the 12-stage reference monitor pipeline.
@@ -82,7 +97,7 @@ func (rm *ReferenceMonitor) Execute(
 
 	// 3. Capability Authorization (Default-Deny)
 	dec, err := rm.evaluateCapability(authCtx, env)
-	if err != nil || !dec.Allowed {
+	if err != nil || (!dec.Allowed && dec.Code != policy.DecisionApprovalRequired) {
 		reason := "authorization denied"
 		code := "DEFAULT_DENY"
 		if dec != nil {
@@ -104,7 +119,7 @@ func (rm *ReferenceMonitor) Execute(
 	env.SetPolicyDetails(dec.PolicyVersion, dec.CapabilityID, effClass)
 
 	// 5. Destination Security Validation
-	if env.VerifiedDestination != "" {
+	if env.VerifiedDestination != "" && (strings.HasPrefix(env.VerifiedDestination, "http://") || strings.HasPrefix(env.VerifiedDestination, "https://")) {
 		if err := rm.validateDestination(env.VerifiedDestination); err != nil {
 			_ = env.Transition(StateDenied, "Destination security validation failed: "+err.Error())
 			rm.recordDenial(ctx, env, "UNTRUSTED_DESTINATION", err.Error(), start)
@@ -124,6 +139,37 @@ func (rm *ReferenceMonitor) Execute(
 
 	// 7. Human Approval Verification (if required by policy or approval reference present)
 	if dec.RequiresApproval || env.ApprovalReference != "" {
+		if env.ApprovalReference == "" {
+			_ = env.Transition(StateApprovalRequired, "Operation requires human approval challenge")
+			rm.recordDenial(ctx, env, "APPROVAL_REQUIRED", "Human approval required", start)
+			if rm.approvalEng != nil {
+				hashes := make([]string, len(env.DataObjectRefs))
+				for i, ref := range env.DataObjectRefs {
+					if rm.provStore != nil {
+						if obj, err := rm.provStore.Resolve(ref, env.AuthorizationContextID); err == nil && obj != nil {
+							hashes[i] = obj.ContentHash
+							continue
+						}
+					}
+					hashes[i] = "unknown_hash"
+				}
+				ch, err := rm.approvalEng.Create(
+					env.TrustedPrincipal, env.AuthorizationContextID,
+					env.ToolIdentity, env.Provider, env.Action, env.Resource,
+					env.CanonicalArgs, env.DataObjectRefs, hashes,
+					env.PolicyVersion, env.CredentialCapability,
+				)
+				if err == nil && ch != nil {
+					return map[string]interface{}{
+						"status":       "approval_required",
+						"challenge_id": ch.ID,
+						"expires_at":   ch.ExpiresAt,
+						"message":      "Human approval required. Submit challenge_id via the management API or CLI.",
+					}, nil
+				}
+			}
+			return nil, fmt.Errorf("APPROVAL_REQUIRED: operation requires human approval challenge")
+		}
 		if err := env.Transition(StateApprovalRequired, "Operation requires human approval challenge"); err != nil {
 			return nil, err
 		}
@@ -178,6 +224,9 @@ func (rm *ReferenceMonitor) Execute(
 	durationMs := time.Since(start).Milliseconds()
 	if execErr != nil {
 		_ = env.Transition(StateFailed, execErr.Error())
+		if rm.graph != nil {
+			rm.graph.RecordOperation(env, "EXECUTION_FAILED", execErr.Error(), false, true)
+		}
 		if rm.audit != nil {
 			_ = rm.audit.ReconcileOutcome(ctx, env.OperationID, "FAILED", execErr.Error())
 		}
@@ -185,6 +234,9 @@ func (rm *ReferenceMonitor) Execute(
 	}
 
 	_ = env.Transition(StateSucceeded, fmt.Sprintf("Operation succeeded in %dms", durationMs))
+	if rm.graph != nil {
+		rm.graph.RecordOperation(env, "ALLOWED", "Operation succeeded", true, true)
+	}
 	if rm.audit != nil {
 		_ = rm.audit.ReconcileOutcome(ctx, env.OperationID, "COMPLETED", "")
 	}
@@ -312,14 +364,26 @@ func (rm *ReferenceMonitor) verifyApproval(env *SecurityEnvelope) error {
 		return nil
 	}
 	if env.ApprovalReference == "" {
-		return fmt.Errorf("operation requires human approval challenge; no approval reference provided")
+		return fmt.Errorf("approval required: no challenge reference provided")
 	}
-	_, err := rm.approvalEng.Consume(env.ApprovalReference)
-	return err
+	ch, err := rm.approvalEng.Get(env.ApprovalReference)
+	if err != nil {
+		return fmt.Errorf("approval challenge lookup: %w", err)
+	}
+	if ch.Status != approval.StatusApproved {
+		return fmt.Errorf("challenge %s is not approved (status: %s)", env.ApprovalReference, ch.Status)
+	}
+	if time.Now().After(ch.ExpiresAt) {
+		return fmt.Errorf("challenge %s has expired", env.ApprovalReference)
+	}
+	return nil
 }
 
-// Record denial in audit store
+// Record denial in audit store and causal graph
 func (rm *ReferenceMonitor) recordDenial(ctx context.Context, env *SecurityEnvelope, code, reason string, start time.Time) {
+	if rm.graph != nil {
+		rm.graph.RecordOperation(env, code, reason, false, false)
+	}
 	if rm.audit == nil {
 		return
 	}

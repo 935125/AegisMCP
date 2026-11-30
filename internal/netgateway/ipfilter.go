@@ -3,6 +3,7 @@ package netgateway
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -43,8 +44,21 @@ func IsPrivateOrRestrictedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+		return true
+	}
+
+	normIP := net.ParseIP(addr.String())
+	if normIP == nil {
+		return true
+	}
 	for _, cidr := range privateCIDRs {
-		if cidr.Contains(ip) {
+		if cidr.Contains(normIP) {
 			return true
 		}
 	}
