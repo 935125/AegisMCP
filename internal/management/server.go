@@ -24,6 +24,7 @@ import (
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/config"
 	"github.com/intern_ali/aegismcp/internal/isolation"
+	"github.com/intern_ali/aegismcp/internal/pipeline"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
 	"github.com/intern_ali/aegismcp/internal/replay"
@@ -41,6 +42,7 @@ type Server struct {
 	audit       *telemetry.Store
 	v           *vault.Vault
 	replayEng   *replay.Engine
+	graph       *pipeline.SecurityGraph
 	uiFS        fs.FS
 	mux         *http.ServeMux
 	readToken   string
@@ -51,6 +53,11 @@ type Server struct {
 }
 
 func (s *Server) SetReadToken(token string) { s.readToken = token }
+func (s *Server) SetSecurityGraph(g *pipeline.SecurityGraph) {
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
+	s.graph = g
+}
 func (s *Server) SetRuntimeInfo(version string, iso *isolation.IsolationInfo) {
 	s.version = version
 	s.isolation = iso
@@ -98,6 +105,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/metrics", s.auth(s.handleMetrics))
 	s.mux.HandleFunc("/api/v1/vault", s.auth(s.handleVaultMetadata))
 	s.mux.HandleFunc("/api/v1/replay", s.auth(s.handleReplay))
+	s.mux.HandleFunc("/api/v1/graph", s.auth(s.handleGraph))
+	s.mux.HandleFunc("/api/v1/incident/", s.auth(s.handleIncident))
 	s.mux.HandleFunc("/api/v1/shutdown", s.auth(func(w http.ResponseWriter, r *http.Request) {
 		if s.shutdown == nil {
 			s.writeError(w, 503, "shutdown unavailable")
@@ -426,6 +435,36 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	if s.graph == nil {
+		s.writeJSON(w, http.StatusOK, map[string]interface{}{"nodes": []interface{}{}, "edges": []interface{}{}})
+		return
+	}
+	nodes, edges := s.graph.Query(200)
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"nodes": nodes,
+		"edges": edges,
+	})
+}
+
+func (s *Server) handleIncident(w http.ResponseWriter, r *http.Request) {
+	opID := strings.TrimPrefix(r.URL.Path, "/api/v1/incident/")
+	if opID == "" {
+		s.writeError(w, http.StatusBadRequest, "operation ID required")
+		return
+	}
+	if s.graph == nil {
+		s.writeError(w, http.StatusNotFound, "security graph not initialized")
+		return
+	}
+	incident, found := s.graph.GetIncident(opID)
+	if !found {
+		s.writeError(w, http.StatusNotFound, fmt.Sprintf("incident for operation %q not found", opID))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, incident)
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, code int, v interface{}) {

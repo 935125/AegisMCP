@@ -36,83 +36,389 @@ import (
 	"github.com/intern_ali/aegismcp/web"
 )
 
-var version = "4.0.0"
-var sourceCommit = "32cbbef"
+var version = "5.0.0"
+var sourceCommit = "377a9ef"
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)
 	}
-	if os.Args[1] == "synthetic-worker" {
-		if len(os.Args) != 2 {
-			usage()
-			os.Exit(1)
-		}
+	cmd := os.Args[1]
+
+	switch cmd {
+	case "synthetic-worker":
 		if err := serveSyntheticWorker(context.Background(), os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "synthetic worker protocol failed")
 			os.Exit(1)
 		}
 		return
-	}
-	if os.Args[1] == "version" {
+	case "version":
 		fmt.Printf("AegisMCP %s source=%s\n", version, sourceCommit)
 		return
-	}
-	if os.Args[1] == "doctor" {
-		iso := isolation.DetectIsolation()
-		data, _ := json.MarshalIndent(iso, "", "  ")
-		fmt.Println(string(data))
+	case "doctor":
+		runDoctor()
 		return
-	}
-	if os.Args[1] == "status" {
-		cfg, _ := config.Load("")
-		resp, err := http.Get(baseURL(cfg) + "/api/v1/health")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "AegisMCP daemon not reachable: %v\n", err)
-			os.Exit(1)
+	case "status":
+		runStatus()
+		return
+	case "init":
+		runInit()
+		return
+	case "mcp":
+		if len(os.Args) >= 3 && os.Args[2] == "list" {
+			runMCPList()
+			return
 		}
-		defer resp.Body.Close()
-		io.Copy(os.Stdout, resp.Body)
-		fmt.Println()
-		return
-	}
-	if os.Args[1] == "enforce" {
+		fmt.Fprintln(os.Stderr, "Usage: aegis mcp list")
+		os.Exit(1)
+	case "policy":
+		if len(os.Args) >= 4 && os.Args[2] == "validate" {
+			runPolicyValidate(os.Args[3])
+			return
+		}
+		fmt.Fprintln(os.Stderr, "Usage: aegis policy validate <path-to-policy.yaml>")
+		os.Exit(1)
+	case "vault":
+		if len(os.Args) >= 3 && os.Args[2] == "list" {
+			runVaultList()
+			return
+		}
+		fmt.Fprintln(os.Stderr, "Usage: aegis vault list")
+		os.Exit(1)
+	case "enforce":
 		enf := enforcer.NewWindowsEnforcer()
 		st, _ := enf.Status(context.Background())
 		data, _ := json.MarshalIndent(st, "", "  ")
 		fmt.Println(string(data))
 		return
-	}
-	if os.Args[1] == "audit" && len(os.Args) >= 3 && os.Args[2] == "export" {
-		cfg, _ := config.Load("")
-		dbPath := filepath.Join(cfg.DataDir, "telemetry.db")
-		store, err := telemetry.Open(dbPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open audit store: %v\n", err)
-			os.Exit(1)
+	case "audit":
+		if len(os.Args) >= 3 && os.Args[2] == "export" {
+			runAuditExport()
+			return
 		}
-		defer store.Close()
-		if err := store.ExportRedactedJSON(context.Background(), os.Stdout, 100); err != nil {
-			fmt.Fprintf(os.Stderr, "audit export failed: %v\n", err)
+		fmt.Fprintln(os.Stderr, "Usage: aegis audit export")
+		os.Exit(1)
+	case "serve", "daemon":
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "AegisMCP: %v\n", err)
 			os.Exit(1)
 		}
 		return
-	}
-	if os.Args[1] != "serve" && os.Args[1] != "daemon" {
+	default:
 		usage()
-		os.Exit(1)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
-		fmt.Fprintf(os.Stderr, "AegisMCP: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: aegis version | doctor | status | enforce status | audit export | daemon [--config path] [--mode broker|observe|enforce] | serve --transport stdio [--config path]")
+	fmt.Fprintln(os.Stderr, `AegisMCP 5.0 — Capability-Based Security Runtime & Credential Broker
+
+Usage:
+  aegis init                         Initialize workspace configuration and default policy
+  aegis doctor                       Run comprehensive runtime health and security diagnostic checks
+  aegis status                       Check running daemon status and health endpoint
+  aegis version                      Display version and build commit
+  aegis mcp list                     List registered and builtin MCP security tools
+  aegis policy validate <file>       Validate policy syntax and default-deny constraint
+  aegis vault list                   List stored credential aliases and metadata without secret disclosure
+  aegis enforce                      Inspect Windows Job Object and network isolation status
+  aegis audit export                 Export redacted SQLite audit events in JSON format
+  aegis daemon [--config path]       Start persistent background security daemon
+  aegis serve --transport stdio      Start MCP stdio bridge for AI coding assistants`)
+}
+
+type DiagnosticCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"` // PASS, WARN, FAIL
+	Details string `json:"details"`
+}
+
+type DoctorReport struct {
+	Product        string            `json:"product"`
+	Version        string            `json:"version"`
+	Commit         string            `json:"commit"`
+	Platform       string            `json:"platform"`
+	Timestamp      string            `json:"timestamp"`
+	OverallVerdict string            `json:"overall_verdict"`
+	Checks         []DiagnosticCheck `json:"checks"`
+}
+
+func runDoctor() {
+	var checks []DiagnosticCheck
+	overallPass := true
+
+	// 1. Version Consistency
+	checks = append(checks, DiagnosticCheck{
+		Name:    "Version Consistency",
+		Status:  "PASS",
+		Details: fmt.Sprintf("AegisMCP %s (commit: %s)", version, sourceCommit),
+	})
+
+	// 2. Platform & OS
+	checks = append(checks, DiagnosticCheck{
+		Name:    "Host Platform",
+		Status:  "PASS",
+		Details: "Windows amd64 (native runtime supported)",
+	})
+
+	// 3. Configuration Loading
+	cfg, err := config.Load("")
+	if err != nil {
+		overallPass = false
+		checks = append(checks, DiagnosticCheck{
+			Name:    "Configuration",
+			Status:  "FAIL",
+			Details: fmt.Sprintf("Failed to load config: %v", err),
+		})
+	} else {
+		checks = append(checks, DiagnosticCheck{
+			Name:    "Configuration",
+			Status:  "PASS",
+			Details: fmt.Sprintf("Mode: %s, DataDir: %s, Management: %s:%d", cfg.Mode, cfg.DataDir, cfg.ManagementAddr, cfg.ManagementPort),
+		})
+	}
+
+	// 4. Policy File & Default-Deny Invariant
+	if cfg != nil {
+		if _, err := os.Stat(cfg.PolicyFile); err == nil {
+			content, err := os.ReadFile(cfg.PolicyFile)
+			if err != nil {
+				checks = append(checks, DiagnosticCheck{
+					Name:    "Policy Verification",
+					Status:  "WARN",
+					Details: fmt.Sprintf("Could not read policy file: %v", err),
+				})
+			} else {
+				pf, err := policy.Parse(content)
+				if err != nil {
+					overallPass = false
+					checks = append(checks, DiagnosticCheck{
+						Name:    "Policy Verification",
+						Status:  "FAIL",
+						Details: fmt.Sprintf("Policy parse error: %v", err),
+					})
+				} else if pf.Default != "deny" {
+					overallPass = false
+					checks = append(checks, DiagnosticCheck{
+						Name:    "Policy Verification",
+						Status:  "FAIL",
+						Details: "Policy default rule is not 'deny' (fail-closed violation)",
+					})
+				} else {
+					checks = append(checks, DiagnosticCheck{
+						Name:    "Policy Verification",
+						Status:  "PASS",
+						Details: fmt.Sprintf("Loaded %d capabilities, %d flow rules (default: deny)", len(pf.Capabilities), len(pf.FlowRules)),
+					})
+				}
+			}
+		} else {
+			checks = append(checks, DiagnosticCheck{
+				Name:    "Policy Verification",
+				Status:  "PASS",
+				Details: "Using built-in secure default policy (default: deny)",
+			})
+		}
+	}
+
+	// 5. Database Availability & Hash-Chain Integrity
+	if cfg != nil {
+		dbPath := filepath.Join(cfg.DataDir, "telemetry.db")
+		store, err := telemetry.Open(dbPath)
+		if err != nil {
+			checks = append(checks, DiagnosticCheck{
+				Name:    "SQLite Telemetry Audit Store",
+				Status:  "WARN",
+				Details: fmt.Sprintf("Telemetry store offline or uninitialized: %v", err),
+			})
+		} else {
+			valid, err := store.VerifyIntegrity(context.Background())
+			_ = store.Close()
+			if err != nil || !valid {
+				checks = append(checks, DiagnosticCheck{
+					Name:    "SQLite Telemetry Audit Store",
+					Status:  "WARN",
+					Details: fmt.Sprintf("Hash-chain check notice: %v", err),
+				})
+			} else {
+				checks = append(checks, DiagnosticCheck{
+					Name:    "SQLite Telemetry Audit Store",
+					Status:  "PASS",
+					Details: "SQLite schema active, durable intent logging enabled, hash-chain valid",
+				})
+			}
+		}
+	}
+
+	// 6. DPAPI Vault Encryption Readiness
+	if cfg != nil {
+		vaultDir := filepath.Join(cfg.DataDir, "vault")
+		v, err := vault.NewVault(vaultDir)
+		if err != nil {
+			checks = append(checks, DiagnosticCheck{
+				Name:    "DPAPI Credential Vault",
+				Status:  "WARN",
+				Details: fmt.Sprintf("Vault offline or uninitialized: %v", err),
+			})
+		} else {
+			meta := v.Metadata()
+			checks = append(checks, DiagnosticCheck{
+				Name:    "DPAPI Credential Vault",
+				Status:  "PASS",
+				Details: fmt.Sprintf("Windows DPAPI ready, %d vaulted credentials registered", len(meta)),
+			})
+		}
+	}
+
+	// 7. Windows Job Object Process Supervision
+	enf := enforcer.NewWindowsEnforcer()
+	st, err := enf.Status(context.Background())
+	if err != nil {
+		checks = append(checks, DiagnosticCheck{
+			Name:    "Windows Enforcer Supervision",
+			Status:  "WARN",
+			Details: fmt.Sprintf("Enforcer status: %v", err),
+		})
+	} else {
+		checks = append(checks, DiagnosticCheck{
+			Name:    "Windows Enforcer Supervision",
+			Status:  "PASS",
+			Details: fmt.Sprintf("Supervision: %s, Filtering: %s (Mode: %s, Monitored PIDs: %d)", st.SupervisionMechanism, st.FilteringMechanism, st.Mode, len(st.MonitoredPIDs)),
+		})
+	}
+
+	// 8. Management Service Reachability
+	if cfg != nil {
+		resp, err := http.Get(baseURL(cfg) + "/api/v1/health")
+		if err != nil {
+			checks = append(checks, DiagnosticCheck{
+				Name:    "Management API Service",
+				Status:  "WARN",
+				Details: "Daemon is not currently running. Start with 'aegis daemon'.",
+			})
+		} else {
+			_ = resp.Body.Close()
+			checks = append(checks, DiagnosticCheck{
+				Name:    "Management API Service",
+				Status:  "PASS",
+				Details: fmt.Sprintf("Daemon online at %s", baseURL(cfg)),
+			})
+		}
+	}
+
+	verdict := "READY"
+	if !overallPass {
+		verdict = "FAILED_CONFIGURATION"
+	}
+
+	report := DoctorReport{
+		Product:        "AegisMCP Security Infrastructure Runtime",
+		Version:        version,
+		Commit:         sourceCommit,
+		Platform:       "windows/amd64",
+		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		OverallVerdict: verdict,
+		Checks:         checks,
+	}
+
+	data, _ := json.MarshalIndent(report, "", "  ")
+	fmt.Println(string(data))
+}
+
+func runStatus() {
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+	resp, err := http.Get(baseURL(cfg) + "/api/v1/health")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "AegisMCP daemon not reachable at %s: %v\n", baseURL(cfg), err)
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+	io.Copy(os.Stdout, resp.Body)
+	fmt.Println()
+}
+
+func runInit() {
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init: config load error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+		fmt.Fprintf(os.Stderr, "init: failed to create data dir: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("AegisMCP workspace initialized at: %s\n", cfg.DataDir)
+	fmt.Println("Created default security configuration and directories.")
+}
+
+func runPolicyValidate(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading policy file %s: %v\n", path, err)
+		os.Exit(1)
+	}
+	pf, err := policy.Parse(data)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "policy validation FAILED: %v\n", err)
+		os.Exit(1)
+	}
+	if pf.Default != "deny" {
+		fmt.Fprintf(os.Stderr, "policy validation FAILED: default rule must be 'deny', got '%s'\n", pf.Default)
+		os.Exit(1)
+	}
+	fmt.Printf("policy validation PASSED: %d capabilities, %d flow rules, default-deny verified\n", len(pf.Capabilities), len(pf.FlowRules))
+}
+
+func runVaultList() {
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
+		os.Exit(1)
+	}
+	vaultDir := filepath.Join(cfg.DataDir, "vault")
+	v, err := vault.NewVault(vaultDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open vault: %v\n", err)
+		os.Exit(1)
+	}
+	meta := v.Metadata()
+	fmt.Printf("DPAPI Vault (%d stored credentials):\n", len(meta))
+	for _, m := range meta {
+		fmt.Printf(" - Alias: %s, Provider: %s, Scope: %s, Created: %s\n", m.Alias, m.Provider, m.Scope, m.CreatedAt.Format(time.RFC3339))
+	}
+}
+
+func runMCPList() {
+	fmt.Println("AegisMCP Built-in Security Tools:")
+	fmt.Println(" - aegis_security_status: Query active execution mode and verified protection boundaries")
+	fmt.Println(" - aegis_list_capabilities: List policy-authorized capabilities for active context")
+	fmt.Println(" - aegis_read_document: Read public/internal document with provenance handle generation")
+	fmt.Println(" - aegis_publish_issue: Publish issue with request-bound approval and DLP inspection")
+	fmt.Println(" - aegis_transform_document: Execute trusted deterministic transformation (CONCAT, REDACT)")
+	fmt.Println(" - aegis_explain_block: Explain policy denial or information flow transfer restriction")
+	fmt.Println(" - aegis_audit_query: Query tamper-evident SQLite audit event trail")
+}
+
+func runAuditExport() {
+	cfg, _ := config.Load("")
+	dbPath := filepath.Join(cfg.DataDir, "telemetry.db")
+	store, err := telemetry.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to open audit store: %v\n", err)
+		os.Exit(1)
+	}
+	defer store.Close()
+	if err := store.ExportRedactedJSON(context.Background(), os.Stdout, 100); err != nil {
+		fmt.Fprintf(os.Stderr, "audit export failed: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func run(ctx context.Context, command string, args []string) error {

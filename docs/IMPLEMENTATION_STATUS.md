@@ -1,40 +1,47 @@
-# AegisMCP 3.0 — Implementation Status (`docs/IMPLEMENTATION_STATUS.md`)
+# AegisMCP 5.0 — Consolidated Implementation Status & Engineering Backlog
 
-**Last Updated:** 2026-11-27  
-**Version:** 3.0.0  
+**Version:** 5.0.0  
 **Build Target:** Windows 11 (`windows/amd64`, CGO_ENABLED=0)  
-**Binary Output:** `bin/aegis.exe` (10.42 MB)  
-**SHA-256 Checksum:** `85ACA8ACA9187BA3E65BA94AA7C73D9BBAA80D4439DF3C5BBDA8BB28C456EA58`  
-**Embedded UI:** Active (React 18 production build embedded into binary via `web/embed.go`)
-
-## Status Legend
-- `NOT STARTED` — Work has not begun.
-- `IN PROGRESS` — Currently being implemented or verified.
-- `IMPLEMENTED` — Code written, awaiting build/test verification.
-- `BUILD VERIFIED` — Compiles cleanly with zero warnings/errors.
-- `TEST VERIFIED` — Unit and integration tests pass with real execution evidence.
-- `BLOCKED` — Blocked by external environment dependency (explicitly documented).
-- `FAILED` — Verification failed and requires remediation.
+**Binary Output:** `bin/aegis.exe`  
+**Git Commit:** `377a9ef39bd63d8a56b5ae3af608c10ec1e72137`  
+**Remote Synchronized:** `https://github.com/935125/AegisMCP.git` (`main`)  
+**Status Audit Date:** 2026-11-30  
 
 ---
 
-## Phase & Module Tracking Matrix
+## 1. Classification Taxonomy
 
-| Phase | Module | Implementation Status | Build Status | Test Status | Security Verification Status | Evidence & Invariants |
-|---|---|---|---|---|---|---|
-| **Phase 0** | Independent Implementation Audit & Gap Analysis | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Catalogued and resolved P0-1 (session taint evasion), P0-2 (multi-client port clash), P1-1 (downstream proxying), P1-2 (provenance persistence), P1-3 (intent pre-logging), P1-4 (replay API), P2-1 (frontend embedding). `docs/INDEPENDENT_IMPLEMENTATION_AUDIT.md`, `docs/SECURITY_GAP_ANALYSIS.md`, `docs/REMEDIATION_BACKLOG.md`. |
-| **Phase 1** | Trust Boundary Hardening & Gateway (`internal/gateway`, `internal/identity`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Session contexts bound to transport connection lifecycle (`connCtx`), preventing caller session spoofing. Single-instance daemon probe prevents port conflicts. Stdio protocol separation verified (stdout reserved exclusively for JSON-RPC 2.0 frames). `cmd/aegis/main.go`, `internal/gateway/gateway.go`. |
-| **Phase 2** | Downstream MCP Proxying (`internal/proxy`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Forwarding proxy for downstream MCP servers. Enforces tool namespace prefixing (`<worker>__<tool>`), tool allowlisting, SHA-256 tool schema hashing, and fail-closed schema drift detection (`SCHEMA_DRIFT_DETECTED`). Tested in `internal/proxy/proxy_test.go`. |
-| **Phase 3** | Provenance-Aware Information Flow Control 2.0 (`internal/provenance`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Formal security lattice with 6 trusted transformation primitives (`CONCAT`, `PROJECT`, `REDACT`, `FILTER`, `METADATA`, `SUMMARIZE`). Verified that redaction never lowers classification without policy authorization. SQLite schema for persistent provenance graph. Tested in `internal/provenance/store_test.go`. |
-| **Phase 4** | Capability Authorization Engine (`internal/policy`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Strict default-deny YAML policy engine; lock-free atomic snapshot eval (96 ns/op); path traversal and wildcards normalized. Tested in `internal/policy/engine_test.go`. |
-| **Phase 5** | Durable Intent Pre-Logging & Replay Simulation (`internal/telemetry`, `internal/replay`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Durable pre-write logging (`RecordIntent`) before tool execution; automatic crash recovery reconciles orphaned intents as `INDETERMINATE` with unbroken SHA-256 hash chaining. Replay engine simulates counterfactual policies side-effect-free. Tested in `internal/telemetry/store_test.go`, `internal/replay/engine_test.go`. |
-| **Phase 6** | Request-Bound Human Approval (`internal/approval`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | SHA-256 canonical challenge binding; atomic one-time consumption prevents replay attacks; fail-closed expiration. Tested in `internal/approval/engine_test.go`. |
-| **Phase 7** | Worker Supervisor & Isolation (`internal/isolation`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Process supervision with sanitized environment; Enforce mode fails closed (`ISOLATION_UNAVAILABLE`) when Docker/WSL container isolation is absent. Tested in `internal/isolation/supervisor.go`. |
-| **Phase 8** | Deterministic DLP Scanner (`internal/scanner`, `test/benchmarks`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Regex + Shannon entropy scanner (34-37 MB/s). Quantitative evaluation across 40 corpus targets: 90.5% precision, 95.0% recall, 92.7% F1 score. Redacted evidence in audit logs. Tested in `test/benchmarks/dlp_eval_test.go`. |
-| **Phase 9** | Security Management API (`internal/management`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Loopback bound (`127.0.0.1:8787`) with persistent Bearer token (`~/.aegismcp/mgmt.token`), strict Origin checking, SSE live telemetry stream, and embedded React UI. `internal/management/server.go`. |
-| **Phase 10** | Embedded React Security Command Center (`web/`, `web/embed.go`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | React 18 + TypeScript + Vite + Tailwind CSS embedded directly into Go binary via `//go:embed all:dist`. Zero external runtime file dependencies. Clean TypeScript compilation. |
-| **Phase 11** | Antigravity MCP Integration (`integrations/antigravity`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Verified stdio JSON-RPC MCP configuration for Google Antigravity, Claude Code, and Cursor. `integrations/antigravity/aegismcp_config.json`. |
-| **Phase 12** | Adversarial Security & Fuzz Testing (`test/adversarial`, `test/fuzz`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | 10 adversarial security tests passing; 2 fuzz targets passing (>580,000 executions with 0 panics). `docs/SECURITY_TEST_RESULTS.md`. |
-| **Phase 13** | Research Baseline Comparative Evaluation (`test/research`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Rigorous empirical matrix comparing Baseline A (Capability Alone), Baseline B (+DLP), Baseline C (+Managed IFC), and Baseline D (Full AegisMCP). Demonstrates prevention of cross-tool data transfer where traditional mechanisms fail. `test/research/baseline_comparison_test.go`, `docs/RESEARCH_CONTRIBUTION.md`. |
-| **Phase 14** | Performance Benchmarks (`test/benchmarks`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | Microbenchmarks verify sub-millisecond overhead: Policy eval 96.60 ns/op; IFC eval 21.86 ns/op; 100 concurrent workers 20.29 ns/op; DLP 34-37 MB/s. `docs/BENCHMARK_RESULTS.md`. |
-| **Phase 15** | Release Engineering & Lifecycle Tooling (`scripts/`) | `TEST VERIFIED` | `BUILD VERIFIED` | `TEST VERIFIED` | `TEST VERIFIED` | `Build-Aegis.ps1`, `Test-Aegis.ps1`, `Start-Aegis.ps1`, `Stop-Aegis.ps1`, `Demo-Aegis.ps1`. Single-command automated builds and E2E verification. Complete SBOM (`docs/SBOM.md`). |
+- **`IMPLEMENTED_AND_VERIFIED`**: Functionality implemented in Go production packages with reproducing test execution evidence.
+- **`IMPLEMENTED_UNVERIFIED`**: Implementation present in source code but lacking automated test coverage.
+- **`PARTIALLY_IMPLEMENTED`**: Architecture and core methods implemented, but edge cases or integrations pending.
+- **`SIMULATED`**: Feature evaluated via synthetic in-memory mocks without actual external systems.
+- **`FAILED`**: Test or verification failure requiring active remediation.
+- **`BLOCKED`**: Blocked by external operating system or hardware boundaries (explicitly disclosed).
+- **`NOT_IMPLEMENTED`**: Out of scope or not yet started.
+
+---
+
+## 2. AegisMCP 5.0 Architectural Component Status
+
+| Component | Subsystem | Status | Verification Evidence |
+| :--- | :--- | :---: | :--- |
+| **Unified Security Pipeline** | `internal/pipeline` | `IMPLEMENTED_AND_VERIFIED` | 12-stage pipeline and immutable `SecurityEnvelope` lifecycle verified in `internal/pipeline/pipeline_test.go` |
+| **Operation Lifecycle State Machine** | `internal/pipeline` | `IMPLEMENTED_AND_VERIFIED` | 11 explicit states (`RECEIVED`..`SUCCEEDED`) and illegal transition blocking verified in `envelope.go` |
+| **Capability Authorization Engine** | `internal/policy` | `IMPLEMENTED_AND_VERIFIED` | Strict default-deny evaluation (96 ns/op) verified in `internal/policy/engine_test.go` |
+| **Join-Semilattice IFC 4.0** | `internal/provenance` | `IMPLEMENTED_AND_VERIFIED` | Formal proof of axioms (reflexivity, antisymmetry, transitivity, $\sqcup$ monotonicity) in `lattice_formal_test.go` |
+| **Session HMAC Resumption Tickets** | `internal/identity` | `IMPLEMENTED_AND_VERIFIED` | Cryptographic HMAC-SHA256 session resumption verified in `internal/identity/session_test.go` |
+| **Stratified DLP Evaluation (N=1,000)** | `internal/scanner` | `IMPLEMENTED_AND_VERIFIED` | Prec=100.0%, Rec=91.60%, F1=95.62% on frozen held-out set verified in `test/benchmarks/dlp_eval_test.go` |
+| **Request-Bound Approvals** | `internal/approval` | `IMPLEMENTED_AND_VERIFIED` | SHA-256 parameter binding, one-time consumption, and replay rejection verified in `internal/approval/engine_test.go` |
+| **Durable Audit & Crash Recovery** | `internal/telemetry` | `IMPLEMENTED_AND_VERIFIED` | Pre-write intent logging, hash-chain tamper detection, and crash recovery verified in `store_test.go` |
+| **DPAPI Credential Vault** | `internal/vault` | `IMPLEMENTED_AND_VERIFIED` | Windows DPAPI encryption and canary secret leakage detection verified in `vault_test.go` |
+| **Destination Validation & SSRF Guard** | `internal/pipeline`, `github` | `IMPLEMENTED_AND_VERIFIED` | Normalization, loopback blocking, private IP rejection, no-redirects verified in `github/provider_test.go` |
+| **Real GitHub Provider Adapter** | `internal/providers/github` | `IMPLEMENTED_AND_VERIFIED` | `repository.read`, `issue.list`, `pull_request.list`, `repository.inspect`, `issue.create` verified in `provider_test.go` |
+| **Downstream MCP Proxying** | `internal/proxy` | `IMPLEMENTED_AND_VERIFIED` | Tool namespacing (`<worker>__<tool>`) and schema drift detection verified in `internal/proxy/proxy_test.go` |
+| **Windows Job Object Supervision** | `internal/enforcer` | `IMPLEMENTED_AND_VERIFIED` | Extended limits (`KILL_ON_JOB_CLOSE`) and process lifecycle termination verified in `windows_test.go` |
+| **Windows Kernel Network Filtering** | `internal/enforcer` | `BLOCKED` | Native Windows Filtering Platform (WFP) driver requires Administrator privileges; honest disclosure in `windows.go` |
+| **Comparative Research Matrix (A–E)** | `test/research` | `IMPLEMENTED_AND_VERIFIED` | Full 8-scenario ablation matrix across Baselines A–E verified in `baseline_comparison_test.go` |
+| **15 Formal Security Invariants** | `test/adversarial` | `IMPLEMENTED_AND_VERIFIED` | All 15 non-negotiable formal architecture invariants verified in `invariants_formal_test.go` |
+| **Developer CLI (`aegis`)** | `cmd/aegis` | `IMPLEMENTED_AND_VERIFIED` | `init`, `doctor`, `status`, `mcp list`, `policy validate`, `vault list`, `enforce`, `audit export` verified |
+| **Embedded React Security Console** | `web/` | `IMPLEMENTED_AND_VERIFIED` | Full TypeScript compilation, unit tests, and production Vite bundle embedded via `embed.go` |
+| **Google Antigravity Onboarding** | `integrations/antigravity` | `IMPLEMENTED_AND_VERIFIED` | Stdio MCP configuration, guided workflow, and readiness checks documented in `README.md` |
+| **Zero Live Secrets in Published Git** | Repository & Git history | `IMPLEMENTED_AND_VERIFIED` | Secret scan verified; commit history sanitized; pushed to `https://github.com/935125/AegisMCP.git` |

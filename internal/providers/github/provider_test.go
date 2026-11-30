@@ -135,3 +135,41 @@ func TestSafeClientDoesNotInheritProxies(t *testing.T) {
 		t.Fatal("TLS verification missing")
 	}
 }
+
+func TestPullRequestAndRepositoryInspection(t *testing.T) {
+	p := &Provider{client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/repos/owner/repo/pulls" {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`[{"id":1,"title":"feat: hardening"}]`)),
+			}, nil
+		}
+		if r.URL.Path == "/repos/owner/repo/readme" {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"name":"README.md","content":"IyBBZWdpc01DUA=="}`)),
+			}, nil
+		}
+		return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"message":"not found"}`))}, nil
+	})}}
+
+	// 1. Pull requests list
+	resPR, err := p.Execute(context.Background(), "pull_request.list", "owner/repo", json.RawMessage(`{}`), fixtureCredential)
+	if err != nil {
+		t.Fatalf("pull_request.list failed: %v", err)
+	}
+	if !strings.Contains(string(resPR.Data), "feat: hardening") {
+		t.Fatalf("unexpected PR response: %s", string(resPR.Data))
+	}
+
+	// 2. Repository inspect
+	resInspect, err := p.Execute(context.Background(), "repository.inspect", "owner/repo", json.RawMessage(`{}`), fixtureCredential)
+	if err != nil {
+		t.Fatalf("repository.inspect failed: %v", err)
+	}
+	if !strings.Contains(string(resInspect.Data), "README.md") {
+		t.Fatalf("unexpected inspect response: %s", string(resInspect.Data))
+	}
+}

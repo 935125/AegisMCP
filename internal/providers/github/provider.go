@@ -154,7 +154,7 @@ func (p *Provider) ValidateRequest(action, resource string, args json.RawMessage
 		return err
 	}
 	switch action {
-	case "repository.read", "issue.list":
+	case "repository.read", "issue.list", "pull_request.list", "repository.inspect":
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(args, &fields) != nil || len(fields) != 0 {
 			return fmt.Errorf("github: read arguments must be empty")
@@ -184,6 +184,10 @@ func (p *Provider) Execute(
 		return p.getRepository(ctx, resource, credential)
 	case "issue.list":
 		return p.listIssues(ctx, resource, credential)
+	case "pull_request.list":
+		return p.listPullRequests(ctx, resource, credential)
+	case "repository.inspect":
+		return p.inspectRepository(ctx, resource, credential)
 	case "issue.create":
 		return p.createIssue(ctx, resource, args, credential)
 	default:
@@ -247,6 +251,46 @@ func (p *Provider) listIssues(ctx context.Context, resource, credential string) 
 		Mock:     false,
 		Provider: "github",
 		Action:   "issue.list",
+		Resource: resource,
+	}, nil
+}
+
+func (p *Provider) listPullRequests(ctx context.Context, resource, credential string) (*broker.ProviderResult, error) {
+	owner, repo, err := validateResource(resource)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/repos/%s/%s/pulls?per_page=50", apiBase, owner, repo)
+	data, err := p.doRequest(ctx, "GET", url, nil, credential)
+	if err != nil {
+		return nil, err
+	}
+	return &broker.ProviderResult{
+		Success:  true,
+		Data:     data,
+		Mock:     false,
+		Provider: "github",
+		Action:   "pull_request.list",
+		Resource: resource,
+	}, nil
+}
+
+func (p *Provider) inspectRepository(ctx context.Context, resource, credential string) (*broker.ProviderResult, error) {
+	owner, repo, err := validateResource(resource)
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("%s/repos/%s/%s/readme", apiBase, owner, repo)
+	data, err := p.doRequest(ctx, "GET", url, nil, credential)
+	if err != nil {
+		return nil, err
+	}
+	return &broker.ProviderResult{
+		Success:  true,
+		Data:     data,
+		Mock:     false,
+		Provider: "github",
+		Action:   "repository.inspect",
 		Resource: resource,
 	}, nil
 }

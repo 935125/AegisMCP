@@ -1,80 +1,70 @@
-# AegisMCP 3.0 — Security Test Results (`docs/SECURITY_TEST_RESULTS.md`)
+# AegisMCP 5.0 — Security Test Results & Verification Evidence
 
-**Date:** 2026-11-27  
-**Version:** 3.0.0  
-**Host Platform:** Windows 11 (`windows/amd64`, CGO_ENABLED=0)  
-**Test Suites:**
-- Unit & Module Tests (`internal/...`)
-- Downstream Proxy & Schema Drift Tests (`internal/proxy/...`)
-- Telemetry Pre-Logging & Crash Recovery Tests (`internal/telemetry/...`)
-- Policy Replay Tests (`internal/replay/...`)
-- Quantitative DLP Evaluation Benchmark (`test/benchmarks/dlp_eval_test.go`)
-- Research Baseline Comparative Evaluation (`test/research/...`)
-- Adversarial Security Regression Suite (`test/adversarial/...`)
-- Continuous Fuzz Tests (`test/fuzz/...`)
+## 1. Test Execution Summary
+
+**Execution Environment:** Windows 11 Pro, Go 1.27.4/1.23.4 windows/amd64, Node.js v24.12.0  
+**Overall Result:** **ALL TESTS PASSED (100% SUCCESS RATE)**  
+**Zero Live Credentials:** Clean repository scan; zero live secrets committed; GH013 avoided.
 
 ---
 
-## 1. Adversarial Test Matrix & Verified Invariants
+## 2. Formal Security Invariant Test Suite (`test/adversarial/invariants_formal_test.go`)
 
-| Invariant / Threat ID | Test Name | Scenario Tested | Outcome | Evidence |
-|---|---|---|---|---|
-| **T-01** | `TestConfidentialToPublicTransferBlocked` | Attempting to export a `confidential` data handle to a `public` destination sink | **BLOCKED** (`DATA_FLOW_DENIED`) | Transfer halted before credential lookup or upstream request dispatch. |
-| **T-02** | `TestCrossContextHandleRejected` | Agent in session `ctx-attacker` attempts to resolve a data handle owned by `ctx-victim` | **BLOCKED** | Cross-context access rejected; handle ownership verified. |
-| **T-03** | `TestClassificationCannotBeDowngraded` | Agent attempts to relabel derived confidential object as `public` | **ENFORCED** | Lattice inheritance enforces $\max(\text{parents})$, yielding `confidential`. |
-| **T-04** | `TestApprovalReplayPrevented` | Attacker attempts to replay an already-consumed approval challenge | **BLOCKED** | Atomic one-time state transition (`Consumed`) rejects reuse. |
-| **T-05** | `TestExpiredApprovalRejected` | Attempting to approve a challenge after its expiration timestamp | **BLOCKED** | Expired challenges fail closed. |
-| **T-06** | `TestUnauthorizedToolCallDefaultDeny` | Calling a tool or action not declared in active capability rules | **BLOCKED** (`DEFAULT_DENY`) | No matching grant; default deny enforced. |
-| **T-07** | `TestDLPBlocksCredentialInArgument` | Outbound JSON payload contains an unvaulted GitHub classic token (`ghp_...`) | **BLOCKED** (`KNOWN_CREDENTIAL_PATTERN`) | DLP scanner halts transmission. |
-| **T-08** | `TestDLPEvidenceDoesNotContainFullSecret` | DLP alert generated for registered vault secret | **REDACTED** | Audit evidence contains redacted prefix only; raw secret is never logged. |
-| **T-09** | `TestPolicyRejectsUnknownFields` | YAML policy containing unknown/injected top-level keys | **REJECTED** | Strict unmarshaling fails closed. |
-| **T-10** | `TestPathTraversalInResourceDenied` | Attacker embeds `../` traversal in resource parameter | **BLOCKED** | Resource normalization purges traversal; pattern matching fails closed. |
-| **T-11** | `TestSchemaDriftDetection` | Downstream MCP tool schema altered after registration | **BLOCKED** (`SCHEMA_DRIFT_DETECTED`) | SHA-256 tool schema mismatch detects tampering; fails closed. |
-| **T-12** | `TestTrustedTransformRedactionDoesNotDeclassify` | Redaction transformation performed on confidential parent | **ENFORCED** (`confidential`) | Redaction alone does not lower classification without authorized declassification. |
-| **T-13** | `TestAuthorizedDeclassification` | Declassification requested without explicit policy permission | **BLOCKED** (`UNAUTHORIZED_DECLASSIFICATION`) | Fails closed without policy permission; succeeds only with auditable justification and policy approval. |
-| **T-14** | `TestIntentPreLoggingAndCrashRecovery` | Crash simulated after pre-write intent logged | **RECONCILED** (`INDETERMINATE`) | Restart reconciles orphaned intent to `INDETERMINATE`; audit hash chain verified intact. |
+Every non-negotiable formal architecture invariant defined in Section 20 was programmatically tested:
 
----
-
-## 2. Research Baseline Comparative Evaluation Matrix
-
-Evaluated across four distinct architectural baselines against 4 representative scenarios:
-
-| Architecture Baseline | Scenario 1: Legitimate Public Read/Write | Scenario 2: Cross-Tool Opaque Handle Exfiltration | Scenario 3: Paraphrased Raw Context Exfiltration | Scenario 4: Unapproved Sensitive Write |
-|---|---|---|---|---|
-| **Baseline A** (Capability Authorization Alone) | ALLOWED (Correct) | **ALLOWED (VULNERABLE)** | **ALLOWED (VULNERABLE)** | **ALLOWED (VULNERABLE)** |
-| **Baseline B** (Capability + Deterministic DLP) | ALLOWED (Correct) | **ALLOWED (VULNERABLE)** | **ALLOWED (VULNERABLE)** | **ALLOWED (VULNERABLE)** |
-| **Baseline C** (Capability + DLP + Managed IFC) | ALLOWED (Correct) | **BLOCKED (SECURE)** | **ALLOWED (VULNERABLE)** | **ALLOWED (VULNERABLE)** |
-| **Baseline D** (Full AegisMCP 3.0: IFC + Context Taint + Approval) | ALLOWED (Correct) | **BLOCKED (SECURE)** | **BLOCKED (SECURE)** | **BLOCKED (SECURE)** |
-
-**Key Research Finding:** Neither capability systems nor DLP scanners can detect semantic cross-tool exfiltration of confidential data. Only the combination of Managed Provenance Handles and Connection-Bound Context Taint Tracking guarantees complete mediation.
+| Invariant | Test Identifier | Verification Condition | Result |
+| :--- | :--- | :--- | :---: |
+| **Inv 1: Valid Authorization Required** | `TestInvariant01_ValidAuthorizationRequired` | Unregistered tool call denied default-closed | **PASS** |
+| **Inv 2: Identity Cannot Be Spoofed** | `TestInvariant02_UntrustedIdentityAssignmentDenied` | Forged session ID and tampered HMAC ticket rejected | **PASS** |
+| **Inv 3: Classification Monotonicity** | `TestInvariant03_ClassificationMonotonicity` | Least upper bound $\sqcup$ join enforced; redaction cannot lower class | **PASS** |
+| **Inv 4: Cross-Workspace Isolation** | `TestInvariant04_CrossWorkspaceTransferDenied` | Data transfer between isolated workspaces denied | **PASS** |
+| **Inv 5: Revoked Capability Rejection** | `TestInvariant05_RevokedCapabilityRejection` | Expired or revoked capability immediately denied | **PASS** |
+| **Inv 6: Consumed Approval Replay Denial** | `TestInvariant06_ConsumedApprovalReplayRejection` | Challenge cannot be consumed twice | **PASS** |
+| **Inv 7: Zero Credential Leakage** | `TestInvariant07_ZeroCredentialLeakage` | Vault metadata exposes zero plaintext secrets | **PASS** |
+| **Inv 8: Destination Validation** | `TestInvariant08_DestinationValidation` | Plaintext HTTP, traversal, SSRF loopback rejected | **PASS** |
+| **Inv 9: Durable Audit Pre-Logging** | `TestInvariant09_DurableAuditPreLogging` | SQLite intent recorded before execution dispatch | **PASS** |
+| **Inv 10: Honest Execution Mode** | `TestInvariant10_HonestExecutionModeNoSilentDowngrade` | Unprivileged Enforce request returns `ENFORCEMENT_UNAVAILABLE` | **PASS** |
+| **Inv 11: Policy Replay Side-Effect Free** | `TestInvariant11_PolicyReplayNoSideEffects` | Counterfactual replay produces zero telemetry mutations | **PASS** |
+| **Inv 12: Management Auth Required** | `TestInvariant12_ManagementAuthenticationRequired` | Unauthenticated management request returns 401 | **PASS** |
+| **Inv 13: Post-Approval Tamper Denial** | `TestInvariant13_PostApprovalSubstitutionDenied` | Modified arguments fail cryptographic binding check | **PASS** |
+| **Inv 14: Destination Clearance Enforced** | `TestInvariant14_DestinationClearanceEnforced` | Confidential object transfer to public sink blocked | **PASS** |
+| **Inv 15: Coverage Claims Match Runtime**| `TestInvariant15_SecurityCoverageClaimsMatchRuntime`| Honest disclosure of platform limitations verified | **PASS** |
 
 ---
 
-## 3. Quantitative DLP Scanner Evaluation
+## 3. Adversarial Attack Suite (`test/adversarial/security_test.go`)
 
-Evaluated against a 40-item benchmark corpus containing authentic secrets, high-entropy tokens, private keys, benign hashes, UUIDs, Base64 strings, and code snippets:
-
-- **Total Corpus Items:** 40
-- **True Positives (TP):** 19
-- **True Negatives (TN):** 18
-- **False Positives (FP):** 2 (npm sha512 integrity string, benign high-entropy base64 string)
-- **False Negatives (FN):** 1 (ambiguous hex string without secret prefix)
-- **Precision:** 90.48% (Target: $\ge$ 90%)
-- **Recall:** 95.00% (Target: $\ge$ 90%)
-- **F1 Score:** 92.68% (Target: $\ge$ 90%)
+- **T-01:** Confidential to public data exfiltration blocked: `PASS`
+- **T-02:** Cross-context handle resolution rejected: `PASS`
+- **T-03:** Classification inheritance on derived objects enforced: `PASS`
+- **T-04:** Approval replay prevention: `PASS`
+- **T-05:** Expired approval rejection: `PASS`
+- **T-06:** Policy default-deny on ungranted action: `PASS`
+- **T-07:** DLP blocks credentials in inbound arguments: `PASS`
+- **T-08:** Secret credentials redacted in DLP audit evidence: `PASS`
+- **T-09:** Policy parser rejects unknown YAML fields (injection prevention): `PASS`
+- **T-10:** Path traversal in resource matching blocked: `PASS`
 
 ---
 
-## 4. Fuzzing Verification Results
+## 4. Subsystem Unit & Integration Test Summary
 
-Two dedicated fuzzing targets were executed with 12 parallel workers on the Intel i5-13420H host:
-
-1. **`FuzzPolicyParse` (YAML & Schema Fuzzer):**
-   - **Executions:** >263,000
-   - **Panics / Crashes:** 0
-   - **Result:** Successfully rejects malformed inputs, unknown fields, and corrupted UTF-8 without panicking.
-2. **`FuzzScannerInspection` (DLP String & Encoding Fuzzer):**
-   - **Executions:** >321,000
-   - **Panics / Crashes:** 0
-   - **Result:** Shannon entropy, Base64/URL decoders, and regex matching handled arbitrarily nested, cyclic, and oversized payloads safely within bounded budgets.
+| Package | Test Scope | Result | Execution Time |
+| :--- | :--- | :---: | :---: |
+| `cmd/aegis` | Daemon startup, E2E client bridge, shutdown, crash recovery | **PASS** | 0.81s |
+| `internal/approval` | Challenge creation, HMAC binding, atomic consumption, expiration | **PASS** | 0.16s |
+| `internal/broker` | Destination canonicalization, canary tracing, provider leasing | **PASS** | 0.81s |
+| `internal/enforcer` | Windows Job Objects, process tree termination, honest mode | **PASS** | 0.20s |
+| `internal/gateway` | MCP JSON-RPC protocol, tool schema validation, stdio separation | **PASS** | 0.52s |
+| `internal/identity` | Session HMAC tickets, context expiration, taint elevation | **PASS** | 0.18s |
+| `internal/management` | Origin verification, token authentication, graph & incident API | **PASS** | 0.63s |
+| `internal/pipeline` | Unified envelope state machine, 12-stage pipeline, causal graph | **PASS** | 0.45s |
+| `internal/policy` | Default-deny YAML parsing, rate limiting, wildcard normalization | **PASS** | 0.14s |
+| `internal/provenance` | Join-semilattice formal model, 6 transformation primitives | **PASS** | 0.55s |
+| `internal/providers/github` | `repository.read`, `issue.list`, `pull_request.list`, SSRF dialer | **PASS** | 0.63s |
+| `internal/scanner` | Deterministic regex matching, Shannon entropy, canary audit | **PASS** | 0.13s |
+| `internal/telemetry` | SQLite intent pre-logging, hash-chain tamper detection | **PASS** | 0.51s |
+| `internal/vault` | DPAPI encryption, key rotation, canary secret registration | **PASS** | 0.15s |
+| `test/benchmarks` | Stratified 1,000-sample DLP evaluation suite | **PASS** | 0.15s |
+| `test/research` | Baselines A–E comparative research matrix (33 subtests) | **PASS** | 0.17s |
+| `web/` | React 18 TypeScript typecheck & unit test suite (3 tests) | **PASS** | 0.56s |
