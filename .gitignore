@@ -12,4 +12,7 @@ web/dist/
 *.tmp
 .cache/
 artifacts/
-test/benchmarks/testdata/
+test/benchmarks/testdata/dlp_dev_300.json
+test/benchmarks/testdata/dlp_val_200.json
+test/benchmarks/testdata/dlp_heldout_500.json
+test/benchmarks/testdata/dlp_benchmark_summary.json

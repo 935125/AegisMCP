@@ -42,6 +42,46 @@ func TestStdioCancellationInterruptsBlockedWrite(t *testing.T) {
 	}
 }
 
+func TestConcurrentCloseInterruptsBlockedWorkerRequest(t *testing.T) {
+	lifetime, stop := context.WithCancel(context.Background())
+	defer stop()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, _, err := proxy.NewStdioExecutor(lifetime, executable, []string{"-test.run=^TestNonReadingWorkerFixture$", "--", "synthetic-nonreader"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	args, _ := json.Marshal(map[string]string{"message": strings.Repeat("x", 512<<10)})
+	finished := make(chan error, 1)
+	go func() { _, err := worker.Execute(context.Background(), "echo", args); finished <- err }()
+	select {
+	case <-finished:
+		t.Fatal("fixture should block without reading")
+	case <-time.After(50 * time.Millisecond):
+	}
+	closed := make(chan struct{})
+	go func() { _ = worker.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		stop()
+		<-closed
+		<-finished
+		t.Fatal("Close waited on the blocked request mutex instead of interrupting the owned worker")
+	}
+	select {
+	case err := <-finished:
+		if err == nil {
+			t.Fatal("closed worker request succeeded")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("closed worker request did not finish")
+	}
+}
+
 func TestNonReadingWorkerFixture(t *testing.T) {
 	if os.Args[len(os.Args)-1] != "synthetic-nonreader" {
 		return

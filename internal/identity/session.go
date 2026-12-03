@@ -154,7 +154,11 @@ func (sm *SessionManager) GetSession(sessionID string) (*AuthorizationContext, *
 	}
 
 	ident := sm.identities[sessionID]
-	return ac, ident, nil
+	if ident == nil {
+		return nil, nil, fmt.Errorf("identity: session identity unavailable")
+	}
+	snapshot := *ident
+	return ac, &snapshot, nil
 }
 
 // Revoke marks a session as revoked, permanently invalidating any future operations.

@@ -1,6 +1,6 @@
 ﻿# Antigravity and MCP integration
 
-Status: **ANTIGRAVITY_IDE_INTEGRATION_UNVERIFIED**. The automated executable/browser fixture uses the official TypeScript MCP SDK. It does not control or prove behavior of the installed Antigravity IDE.
+Status: **MANUAL_VERIFICATION_REQUIRED**. Installed metadata reports Antigravity IDE 2.9.0, editor core 1.107.0, commit `021820754b38bd33967f549fa46e3962c493e320`. The supported CLI independently reports the core version and commit. The automated executable/browser fixture uses the official TypeScript MCP SDK. It does not control or prove behavior of the installed Antigravity IDE. Existing IDE configurations have not been modified.
 
 AegisMCP implements the legacy MCP lifecycle through revision 2025-11-25. Modern 2026 lifecycle support is not implemented. A compatible client must accept the negotiated legacy revision. See the [official protocol lifecycle documentation](https://go.sdk.modelcontextprotocol.io/protocol/).
 

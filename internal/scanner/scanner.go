@@ -87,10 +87,16 @@ func mayMatchKnownPattern(index int, payload string) bool {
 	case `(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}`:
 		// EqualFold preserves the regexp's Unicode simple-fold semantics without
 		// allocating a lowercased copy of each large document.
-		for i := 0; i+len("bearer") <= len(payload); i++ {
-			if (payload[i] == 'b' || payload[i] == 'B') && strings.EqualFold(payload[i:i+len("bearer")], "bearer") {
+		for start := 0; start+len("bearer") <= len(payload); {
+			offset := strings.IndexAny(payload[start:], "bB")
+			if offset < 0 {
+				break
+			}
+			i := start + offset
+			if i+len("bearer") <= len(payload) && strings.EqualFold(payload[i:i+len("bearer")], "bearer") {
 				return true
 			}
+			start = i + 1
 		}
 		return false
 	default:

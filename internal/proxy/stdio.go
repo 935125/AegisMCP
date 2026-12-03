@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,7 +25,7 @@ type StdioExecutor struct {
 	frames chan json.RawMessage
 	done   chan struct{}
 	nextID int64
-	closed bool
+	closed atomic.Bool
 }
 
 // NewStdioExecutor starts an administrator-selected absolute executable. The
@@ -106,7 +107,7 @@ func NewStdioExecutor(ctx context.Context, executable string, args []string) (*S
 func (e *StdioExecutor) request(ctx context.Context, method string, params interface{}) (json.RawMessage, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
+	if e.closed.Load() {
 		return nil, fmt.Errorf("proxy: worker is closed")
 	}
 	if ctx.Err() != nil {
@@ -133,7 +134,7 @@ func (e *StdioExecutor) request(ctx context.Context, method string, params inter
 	for {
 		select {
 		case <-ctx.Done():
-			e.closed = true
+			e.closed.Store(true)
 			_ = e.cmd.Process.Kill()
 			_ = e.in.Close()
 			return nil, fmt.Errorf("proxy: worker request cancelled")
@@ -225,10 +226,9 @@ func (e *StdioExecutor) Execute(ctx context.Context, tool string, args json.RawM
 }
 
 func (e *StdioExecutor) Close() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.closed {
-		e.closed = true
+	// A request can hold mu while blocked in a pipe write. Shutdown must
+	// interrupt that I/O before waiting for request serialization.
+	if e.closed.CompareAndSwap(false, true) {
 		_ = e.in.Close()
 		_ = e.cmd.Process.Kill()
 	}
