@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -29,10 +32,26 @@ type countedMock struct {
 	*mockapi.Provider
 	calls       atomic.Int32
 	credentials *vault.Vault
+	upstream    *httptest.Server
 }
 
 func (p *countedMock) Execute(ctx context.Context, action, resource string, args json.RawMessage, credential string) (*broker.ProviderResult, error) {
 	p.calls.Add(1)
+	if action == "issue.create" && p.upstream != nil {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.upstream.URL, strings.NewReader(string(args)))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+credential)
+		resp, err := p.upstream.Client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("synthetic upstream rejected request")
+		}
+	}
 	return p.Provider.Execute(ctx, action, resource, args, credential)
 }
 
@@ -63,9 +82,13 @@ func gatewayFixture(t testing.TB) (*Gateway, *identity.AuthorizationContext, *co
 	provider := &countedMock{Provider: mockapi.New(), credentials: credentials}
 	brk.RegisterProvider(provider)
 	resolver := identity.NewResolver(config.ModeBroker)
+	auth := resolver.CreateConnectionContext("developer", "synthetic MCP client")
+	if err := credentials.SetAuthority("mockapi-demo", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	gw := New(config.Defaults(), resolver, pol, prov, scan, appr, brk, audit, nil)
 	gw.SetExecutionMutex(&sync.Mutex{})
-	return gw, resolver.CreateConnectionContext("developer", "synthetic MCP client"), provider, appr
+	return gw, auth, provider, appr
 }
 
 type wireResponse struct {

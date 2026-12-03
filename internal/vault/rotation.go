@@ -3,7 +3,6 @@ package vault
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 )
@@ -66,6 +65,9 @@ func (bm *BrokerManager) Revoke(alias, reason string) error {
 	if reason == "" {
 		reason = "Administrative credential revocation"
 	}
+	if err := bm.vault.Remove(alias); err != nil {
+		return fmt.Errorf("vault: durable revocation failed: %w", err)
+	}
 	bm.revocations[alias] = reason
 	return nil
 }
@@ -78,76 +80,20 @@ func (bm *BrokerManager) IsRevoked(alias string) (bool, string) {
 	return ok, reason
 }
 
-// ResolveOpaqueHandle resolves an opaque reference (e.g. "aegis_vault_github") for an authorized target host.
+// ResolveOpaqueHandle is retained only to refuse the legacy credential path.
+// Caller-supplied principal/tool/host strings cannot establish broker authority.
+// Use broker.Execute for independently verified operation-bound execution.
 func (bm *BrokerManager) ResolveOpaqueHandle(handle, targetHost, principal, tool string) (string, error) {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
-
-	alias := strings.TrimPrefix(handle, "aegis_vault_")
-	now := time.Now().UTC()
-
-	// 1. Check revocation
-	if reason, revoked := bm.revocations[alias]; revoked {
-		bm.recordUsage(UsageEvent{
-			Timestamp:  now,
-			Alias:      alias,
-			Principal:  principal,
-			TargetHost: targetHost,
-			Tool:       tool,
-			Success:    false,
-			Reason:     "CREDENTIAL_REVOKED: " + reason,
-		})
-		return "", fmt.Errorf("CREDENTIAL_REVOKED: credential %q has been revoked (%s)", alias, reason)
-	}
-
-	// 2. Metadata and scope check
-	meta, err := bm.vault.GetMetadata(alias)
-	if err != nil {
-		bm.recordUsage(UsageEvent{
-			Timestamp:  now,
-			Alias:      alias,
-			Principal:  principal,
-			TargetHost: targetHost,
-			Tool:       tool,
-			Success:    false,
-			Reason:     "CREDENTIAL_NOT_FOUND",
-		})
-		return "", fmt.Errorf("CREDENTIAL_NOT_FOUND: %w", err)
-	}
-
-	// 3. Destination host vs scope check
-	if meta.Scope != "*" && meta.Scope != targetHost && !strings.HasSuffix(targetHost, "."+meta.Scope) {
-		bm.recordUsage(UsageEvent{
-			Timestamp:  now,
-			Alias:      alias,
-			Principal:  principal,
-			TargetHost: targetHost,
-			Tool:       tool,
-			Success:    false,
-			Reason:     "CREDENTIAL_SCOPE_MISMATCH",
-		})
-		return "", fmt.Errorf("CREDENTIAL_SCOPE_MISMATCH: credential %q is scoped to %q, cannot inject into %q", alias, meta.Scope, targetHost)
-	}
-
-	// 4. Retrieve secret safely
-	secret, err := bm.vault.ResolveSecret(alias)
-	if err != nil {
-		return "", fmt.Errorf("vault: retrieve secret: %w", err)
-	}
-
-	bm.recordUsage(UsageEvent{
-		Timestamp:  now,
-		Alias:      alias,
-		Principal:  principal,
-		TargetHost: targetHost,
-		Tool:       tool,
-		Success:    true,
-	})
-
-	return secret, nil
+	bm.recordUsage(UsageEvent{Timestamp: time.Now().UTC(), Success: false, Reason: "BROKER_AUTHORITY_REQUIRED"})
+	return "", fmt.Errorf("BROKER_AUTHORITY_REQUIRED: legacy opaque-handle resolution is unsupported")
 }
-
 func (bm *BrokerManager) recordUsage(ev UsageEvent) {
+	if len(bm.usageHistory) >= 1024 {
+		copy(bm.usageHistory, bm.usageHistory[1:])
+		bm.usageHistory = bm.usageHistory[:1023]
+	}
 	bm.usageHistory = append(bm.usageHistory, ev)
 }
 

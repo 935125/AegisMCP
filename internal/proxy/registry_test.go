@@ -29,8 +29,8 @@ func TestServerRegistryPersistenceAndRetrieval(t *testing.T) {
 		ToolManifest: []proxy.MCPToolSchema{
 			{Name: "read_file", Description: "read file", InputSchema: json.RawMessage(`{}`)},
 		},
-		WorkspaceID:           "ws-demo",
-		Capability:            "cap-fs",
+		WorkspaceID:          "ws-demo",
+		Capability:           "cap-fs",
 		IsolationRequirement: "cooperative",
 		ResourceLimits: proxy.ResourceLimits{
 			MaxMemoryBytes:   50 * 1024 * 1024,
@@ -75,6 +75,7 @@ func TestFilesystemWorkerConfinement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create fs worker: %v", err)
 	}
+	defer worker.Close()
 
 	ctx := context.Background()
 
@@ -139,5 +140,11 @@ func TestSQLiteWorkerReadOnlyEnforcement(t *testing.T) {
 	_, err = worker.Execute(ctx, "query", json.RawMessage(`{"sql":"INSERT INTO users VALUES (2, 'Bob');"}`))
 	if err == nil || !strings.Contains(err.Error(), "MUTATION_DENIED") {
 		t.Errorf("expected MUTATION_DENIED for INSERT, got: %v", err)
+	}
+	for _, sql := range []string{"PRAGMA query_only=OFF", "SELECT 1; PRAGMA user_version=1", "SELECT 1; VACUUM INTO 'unwanted.db'"} {
+		args, _ := json.Marshal(map[string]string{"sql": sql})
+		if _, err := worker.Execute(ctx, "query", args); err == nil {
+			t.Fatal("read-only worker accepted mutating statement sequence")
+		}
 	}
 }

@@ -65,10 +65,7 @@ type WindowsEnforcer struct {
 // NewWindowsEnforcer creates an enforcer instance configured for the Windows platform.
 func NewWindowsEnforcer() *WindowsEnforcer {
 	admin := checkWindowsAdmin()
-	mechanism := "Windows Cooperative Proxy + Job Object Supervision"
-	if admin {
-		mechanism = "Windows Firewall / WFP Packet Inspection + Job Object"
-	}
+	mechanism := "Windows Job Object Supervision (network filtering unavailable)"
 	return &WindowsEnforcer{
 		BaseEnforcer: NewBaseEnforcer(mechanism),
 		isAdmin:      admin,
@@ -79,12 +76,13 @@ func (w *WindowsEnforcer) Install(ctx context.Context, policy EnforcementPolicy)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.policy = policy
-
 	// If Enforce mode is explicitly requested but we lack administrative privileges,
 	// fail closed with ENFORCEMENT_UNAVAILABLE per non-negotiable invariant.
-	if policy.Mode == ModeEnforced && !w.isAdmin {
-		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: OS-level Windows Filtering Platform (WFP) network packet enforcement requires elevated Administrator privileges; operating in Cooperative mode")
+	if policy.Mode == ModeEnforced {
+		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: no verified OS network filtering implementation is installed")
+	}
+	if w.installed {
+		return fmt.Errorf("enforcer: already installed")
 	}
 
 	// Create a native Windows Job Object for managed process supervision
@@ -97,41 +95,47 @@ func (w *WindowsEnforcer) Install(ctx context.Context, policy EnforcementPolicy)
 	// Configure Kill-On-Job-Close to prevent orphaned background processes
 	var info joxLimitInfo
 	info.LimitFlags = jobObjectLimitKillOnJobClose
-	procSetInformationJobObject.Call(
+	configured, _, configErr := procSetInformationJobObject.Call(
 		uintptr(w.jobHandle),
 		jobObjectExtendedLimitInformation,
 		uintptr(unsafe.Pointer(&info)),
 		uintptr(unsafe.Sizeof(info)),
 	)
+	if configured == 0 {
+		procCloseHandle.Call(uintptr(w.jobHandle))
+		w.jobHandle = 0
+		return fmt.Errorf("enforcer: configure job limits failed: %v", configErr)
+	}
 
+	w.policy = policy
 	w.installed = true
 	return nil
 }
 
 func (w *WindowsEnforcer) RegisterProcess(ctx context.Context, p identity.ProcessIdentity) error {
-	if err := w.BaseEnforcer.RegisterProcess(ctx, p); err != nil {
-		return err
-	}
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	// If Job Object is active, assign process
-	if w.jobHandle != 0 && p.PID > 0 {
-		hProc, err := syscall.OpenProcess(processSetQuota|syscall.PROCESS_TERMINATE, false, uint32(p.PID))
-		if err == nil && hProc != 0 {
-			defer syscall.CloseHandle(hProc)
-			_, _, _ = procAssignProcessToJob.Call(uintptr(w.jobHandle), uintptr(hProc))
-		}
+	if !w.installed || w.jobHandle == 0 || p.PID <= 0 {
+		return fmt.Errorf("enforcer: active supervision and valid process required")
 	}
+	hProc, err := syscall.OpenProcess(processSetQuota|syscall.PROCESS_TERMINATE, false, uint32(p.PID))
+	if err != nil || hProc == 0 {
+		return fmt.Errorf("enforcer: process handle unavailable")
+	}
+	defer syscall.CloseHandle(hProc)
+	assigned, _, assignErr := procAssignProcessToJob.Call(uintptr(w.jobHandle), uintptr(hProc))
+	if assigned == 0 {
+		return fmt.Errorf("enforcer: process was not assigned to supervision job: %v", assignErr)
+	}
+	w.processes[p.PID] = p
 	return nil
 }
 
 func (w *WindowsEnforcer) UpdatePolicy(ctx context.Context, policy EnforcementPolicy) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if policy.Mode == ModeEnforced && !w.isAdmin {
-		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: cannot switch to Enforced mode without Administrator privileges")
+	if policy.Mode == ModeEnforced {
+		return fmt.Errorf("ENFORCEMENT_UNAVAILABLE: no verified OS network filtering implementation is installed")
 	}
 	w.policy = policy
 	return nil
@@ -147,12 +151,8 @@ func (w *WindowsEnforcer) Status(ctx context.Context) (EnforcementStatus, error)
 	}
 
 	supervisionMech := "Windows Job Object (Process Tree & Lifecycle Termination)"
-	filteringMech := "Cooperative Loopback / Application Proxy Redirection"
+	filteringMech := "Unavailable; no network rules installed"
 	kernelActive := false
-	if w.isAdmin {
-		filteringMech = "Windows Filtering Platform (WFP) / Windows Firewall"
-		kernelActive = true
-	}
 
 	limitations := []string{
 		"Job Objects manage process lifecycle and limits, but do not block raw socket calls without WFP/Firewall drivers.",
@@ -173,7 +173,7 @@ func (w *WindowsEnforcer) Status(ctx context.Context) (EnforcementStatus, error)
 		SupervisionMechanism:  supervisionMech,
 		FilteringMechanism:    filteringMech,
 		KernelFilteringActive: kernelActive,
-		RulesActive:           len(w.policy.Rules) + len(w.policy.AllowedHosts),
+		RulesActive:           0,
 		MonitoredPIDs:         pids,
 		Limitations:           limitations,
 		CheckedAt:             time.Now().UTC(),
@@ -204,7 +204,7 @@ func checkWindowsAdmin() bool {
 	r, _, _ := procAllocateAndInitializeSid.Call(
 		uintptr(unsafe.Pointer(&ntAuth[0])),
 		2,
-		0x20, // SECURITY_BUILTIN_DOMAIN_RID
+		0x20,  // SECURITY_BUILTIN_DOMAIN_RID
 		0x220, // DOMAIN_ALIAS_RID_ADMINS
 		0, 0, 0, 0, 0, 0,
 		uintptr(unsafe.Pointer(&sid)),

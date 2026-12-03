@@ -25,12 +25,12 @@ import (
 
 // InstrumentedCounters tracks exact operation side-effects across all security boundaries.
 type InstrumentedCounters struct {
-	PipelineInvocations atomic.Int64
-	CredentialLookups   atomic.Int64
-	ProviderDispatches  atomic.Int64
+	PipelineInvocations  atomic.Int64
+	CredentialLookups    atomic.Int64
+	ProviderDispatches   atomic.Int64
 	NetworkTransmissions atomic.Int64
-	DurableIntents      atomic.Int64
-	DownstreamMCPCalls  atomic.Int64
+	DurableIntents       atomic.Int64
+	DownstreamMCPCalls   atomic.Int64
 }
 
 type countedProvider struct {
@@ -65,12 +65,12 @@ func (w *countedWorkerExecutor) Execute(ctx context.Context, tool string, args j
 }
 
 type mediationHarness struct {
-	gw          *gateway.Gateway
-	authCtx     *identity.AuthorizationContext
-	counters    *InstrumentedCounters
-	approvals   *approval.Engine
-	provStore   *provenance.Store
-	auditStore  *telemetry.Store
+	gw         *gateway.Gateway
+	authCtx    *identity.AuthorizationContext
+	counters   *InstrumentedCounters
+	approvals  *approval.Engine
+	provStore  *provenance.Store
+	auditStore *telemetry.Store
 }
 
 func setupMediationHarness(t *testing.T) *mediationHarness {
@@ -159,6 +159,7 @@ func setupMediationHarness(t *testing.T) *mediationHarness {
 
 	resolver := identity.NewResolver(config.ModeBroker)
 	authCtx := resolver.CreateConnectionContext("developer", "Test Developer")
+	authCtx.WorkspaceID = "workspace-1"
 
 	proxyMgr := proxy.NewManager(prov)
 	proxyMgr.SetGuards(pol, scan)
@@ -332,9 +333,7 @@ func TestCompleteMediationP0(t *testing.T) {
 		// No approval reference supplied
 
 		res, err := refMon.Execute(ctx, env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
-			if e.State == pipeline.StateApproved {
-				h.counters.ProviderDispatches.Add(1)
-			}
+			h.counters.ProviderDispatches.Add(1)
 			return nil, nil
 		})
 
@@ -374,7 +373,7 @@ func TestCompleteMediationP0(t *testing.T) {
 
 		refMon := h.gw.ReferenceMonitor()
 
-		// First execution consumes approval
+		// The reference monitor must consume before invoking a generic executor.
 		env1 := pipeline.NewEnvelope(
 			"op-appr-1", h.authCtx.ID,
 			"developer", "agent-1", "", "workspace-1", h.authCtx.ID,
@@ -386,8 +385,10 @@ func TestCompleteMediationP0(t *testing.T) {
 		env1.ApprovalReference = ch.ID
 
 		_, err = refMon.Execute(ctx, env1, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
-			// Consume approval inside dispatch
-			_, cErr := h.approvals.Consume(e.ApprovalReference)
+			ch, cErr := h.approvals.Get(e.ApprovalReference)
+			if cErr == nil && ch.Status != approval.StatusConsumed {
+				t.Fatal("executor reached before approval consumption")
+			}
 			return map[string]interface{}{"status": "published"}, cErr
 		})
 		if err != nil {

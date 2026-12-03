@@ -22,6 +22,10 @@ func New() *Provider { return &Provider{} }
 // Name returns the provider identifier.
 func (p *Provider) Name() string { return "mockapi" }
 
+func (p *Provider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	return broker.OperationDescriptor{Origin: "mock://mockapi", Path: resource, Scope: action, Method: "CALL", ReadOnly: action == "document.read"}, nil
+}
+
 // ResourceClassification is trusted metadata for the fixed synthetic corpus.
 // Caller labels never assign or lower the sensitivity of a source document.
 func ResourceClassification(resource string) (identity.Classification, error) {

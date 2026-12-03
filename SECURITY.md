@@ -1,19 +1,13 @@
-# Security Policy
+﻿# Security policy
 
-## Reporting a Vulnerability
+Report suspected vulnerabilities privately to the repository maintainer. Do not publish credential values or open a public issue containing exploit details before coordinated review.
 
-Please report vulnerabilities privately to the maintainer before public disclosure.
+The current artifact is a development build with blocked release gates. See [the engineering report](docs/V7_ENGINEERING_REPORT.md), [threat model](docs/THREAT_MODEL.md) and [protection boundaries](docs/SECURITY_BOUNDARIES.md).
 
-Do NOT open a public GitHub issue for security vulnerabilities.
+Protected operations must traverse the gateway and trusted executor. Broker mode does not control unrelated processes, built-in IDE tools, shell commands or model connections. Same-user processes share the Windows DPAPI boundary. Native OS network enforcement is unavailable, and requesting Enforce is refused even if Docker is installed.
 
-## Scope
+DLP supports bounded inspected representations; it does not establish arbitrary fragment tracking or semantic information flow inside an external model. Local audit hashes cannot resist replacement of all local state. Pending approvals are ephemeral; committed broker reservations preserve replay resistance across restart. Unknown external outcomes must remain indeterminate and must not be retried automatically.
 
-AegisMCP's declared security perimeter is documented in `docs/SECURITY_BOUNDARIES.md`.
+Use synthetic credentials for every automated test. Do not publish vaults, tokens, private keys, runtime databases, sensitive logs or unresolved historical credentials. GitHub Push Protection must remain enabled.
 
-## Known Limitations
-
-- AegisMCP mediates only operations routed through its MCP gateway.
-- Same-Windows-user native processes share DPAPI scope.
-- Enforce mode (Mode C) requires Docker + Linux container support.
-- LLM internal paraphrase tracking uses opaque handles and context taint, not perfect neural-layer taint.
-- Local SQLite hash chains detect partial tampering but not full database replacement.
+Windows role files are created with protected current-user/SYSTEM access. Startup refuses previously exposed tokens in a broad-access state directory; migrate to fresh private state and rotate those role credentials. Persistent management/agent tokens have no automatic expiry. Browser memory clearing does not revoke them. See the protection boundaries for migration and session limitations.

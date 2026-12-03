@@ -24,7 +24,7 @@ jobs:
       # https://github.com/actions/setup-go/releases/tag/v7.0.0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version: '1.27.4'
           cache: false
       # https://github.com/actions/setup-node/releases/tag/v7.1.0
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -44,7 +44,9 @@ jobs:
         working-directory: web
         run: npm audit --audit-level=moderate
       - name: Go vulnerability audit
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+        env:
+          GOTOOLCHAIN: go1.27.4
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: Install browser test dependency
         working-directory: web
         run: npx playwright install chromium
@@ -75,9 +77,28 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: stable
+          go-version: '1.27.4'
           cache: false
       - name: Core race detection (Windows DPAPI tests explicitly skip)
         env:
           CGO_ENABLED: '1'
         run: go test -race -count=1 -timeout 180s ./internal/... ./test/...
+  secrets:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify scanner and scan source plus reachable history
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scannerDir = Join-Path $env:RUNNER_TEMP 'aegis-secret-scanner'
+          New-Item -ItemType Directory -Force $scannerDir | Out-Null
+          $archive = Join-Path $scannerDir 'gitleaks.zip'
+          Invoke-WebRequest 'https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/gitleaks_8.24.3_windows_x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3f1a35578631dbfe633cc5b49e6c906e55ff14a4bfd7336a10fb27fe33b6dcd2') { throw 'Scanner checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $scannerDir
+          ./scripts/Scan-Secrets.ps1 -GitleaksPath (Join-Path $scannerDir 'gitleaks.exe')

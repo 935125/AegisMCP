@@ -88,10 +88,11 @@ func Join(c1, c2 Classification) Classification {
 type AuthorizationContext struct {
 	mu sync.RWMutex
 
-	ID        string
-	Principal *Principal
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID          string
+	WorkspaceID string
+	Principal   *Principal
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
 
 	// TaintClassification tracks the high-water classification of data that has
 	// been exposed raw to the model prompt/context window.
@@ -176,7 +177,8 @@ func (r *Resolver) CreateConnectionContext(principalID, principalName string) *A
 	id := "ctx_" + hex.EncodeToString(raw)
 
 	ac := &AuthorizationContext{
-		ID: id,
+		ID:          id,
+		WorkspaceID: "workspace-default",
 		Principal: &Principal{
 			ID:   principalID,
 			Name: principalName,

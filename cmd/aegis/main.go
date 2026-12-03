@@ -23,11 +23,14 @@ import (
 	"github.com/intern_ali/aegismcp/internal/enforcer"
 	"github.com/intern_ali/aegismcp/internal/gateway"
 	"github.com/intern_ali/aegismcp/internal/identity"
+	"github.com/intern_ali/aegismcp/internal/instance"
 	"github.com/intern_ali/aegismcp/internal/isolation"
 	"github.com/intern_ali/aegismcp/internal/localipc"
 	"github.com/intern_ali/aegismcp/internal/management"
+	"github.com/intern_ali/aegismcp/internal/pipeline"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
+	githubprovider "github.com/intern_ali/aegismcp/internal/providers/github"
 	"github.com/intern_ali/aegismcp/internal/providers/mockapi"
 	"github.com/intern_ali/aegismcp/internal/proxy"
 	"github.com/intern_ali/aegismcp/internal/replay"
@@ -37,8 +40,8 @@ import (
 	"github.com/intern_ali/aegismcp/web"
 )
 
-var version = "6.0.0"
-var sourceCommit = "7de1e5f"
+var version = "development"
+var sourceCommit = "unknown"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -56,6 +59,18 @@ func main() {
 		return
 	case "version":
 		fmt.Printf("AegisMCP %s source=%s\n", version, sourceCommit)
+		return
+	case "config":
+		if len(os.Args) < 3 || os.Args[2] != "check" {
+			fmt.Fprintln(os.Stderr, "usage: aegis config check [--config file]")
+			os.Exit(1)
+		}
+		data, err := checkedConfig(os.Args[3:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(string(data))
 		return
 	case "doctor":
 		runDoctor()
@@ -81,17 +96,20 @@ func main() {
 		if len(os.Args) >= 3 {
 			switch os.Args[2] {
 			case "list":
-				runMCPList()
+				if err := listMCP(os.Args[3:]); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
 				return
 			case "config":
-				runMCPConfig()
+				runMCPConfig(os.Args[3:])
 				return
 			case "register":
 				runMCPRegister(os.Args[3:])
 				return
 			}
 		}
-		fmt.Fprintln(os.Stderr, "Usage: aegis mcp [list | config | register <name> <endpoint>]")
+		fmt.Fprintln(os.Stderr, "Usage: aegis mcp [list | config | register [--config file] <name> <filesystem|sqlite> <absolute-path> <capability-id>]")
 		os.Exit(1)
 	case "policy":
 		if len(os.Args) >= 3 {
@@ -119,9 +137,15 @@ func main() {
 			case "set":
 				runVaultSet(os.Args[3:])
 				return
+			case "authorize":
+				if err := authorizeVault(os.Args[3:]); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				return
 			}
 		}
-		fmt.Fprintln(os.Stderr, "Usage: aegis vault [list | set <alias> <provider> <scope> <secret>]")
+		fmt.Fprintln(os.Stderr, "Usage: aegis vault [list | set [--config file] <alias> <provider> <scope> (secret on stdin) | authorize --help]")
 		os.Exit(1)
 	case "enforce":
 		enf := enforcer.NewWindowsEnforcer()
@@ -475,7 +499,7 @@ func runDown() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
-	tokenBytes, err := os.ReadFile(filepath.Join(cfg.DataDir, "mgmt.token"))
+	tokenBytes, err := localipc.ReadToken(cfg.DataDir, "mgmt")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "daemon is not running or token file missing\n")
 		os.Exit(1)
@@ -497,65 +521,20 @@ func runDown() {
 	fmt.Println("AegisMCP daemon received shutdown signal and terminated gracefully.")
 }
 
-func runMCPConfig() {
-	exePath, err := os.Executable()
+func runMCPConfig(args []string) {
+	data, err := mcpConfig(args)
 	if err != nil {
-		exePath = "aegis.exe"
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	cfgSnippet := map[string]interface{}{
-		"mcpServers": map[string]interface{}{
-			"aegismcp": map[string]interface{}{
-				"command": exePath,
-				"args":    []string{"serve", "--transport", "stdio"},
-				"env":     map[string]string{},
-			},
-		},
-	}
-	data, _ := json.MarshalIndent(cfgSnippet, "", "  ")
 	fmt.Println(string(data))
 }
 
 func runMCPRegister(args []string) {
-	if len(args) < 2 {
-		fmt.Println("Usage: aegis mcp register <server-name> <executable-or-local> [capability] [workspace]")
+	if err := registerMCP(args); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	cfg, _ := config.Load("")
-	regPath := filepath.Join(cfg.DataDir, "mcp-servers.json")
-	reg, err := proxy.NewServerRegistry(regPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to open registry: %v\n", err)
-		os.Exit(1)
-	}
-	name := args[0]
-	endpoint := args[1]
-	capID := "cap-" + name
-	ws := "workspace-default"
-	if len(args) >= 3 {
-		capID = args[2]
-	}
-	if len(args) >= 4 {
-		ws = args[3]
-	}
-	s := proxy.ServerRegistration{
-		ID:                   "srv-" + name,
-		Name:                 name,
-		ExecutableOrEndpoint: endpoint,
-		Transport:            proxy.TransportStdio,
-		Capability:            capID,
-		WorkspaceID:           ws,
-		IsolationRequirement: "cooperative",
-		ResourceLimits: proxy.ResourceLimits{
-			MaxMemoryBytes:   64 * 1024 * 1024,
-			MaxExecutionSecs: 30,
-			MaxPayloadBytes:  10 * 1024 * 1024,
-		},
-	}
-	if err := reg.Register(s); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to register server: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("Successfully registered MCP server %q (capability: %s, workspace: %s)\n", name, capID, ws)
 }
 
 func runPolicySimulate(args []string) {
@@ -584,21 +563,11 @@ func runPolicySimulate(args []string) {
 }
 
 func runVaultSet(args []string) {
-	if len(args) < 4 {
-		fmt.Println("Usage: aegis vault set <alias> <provider> <scope> <secret-value>")
+	if err := storeCredential(args, os.Stdin); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	cfg, _ := config.Load("")
-	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to open vault: %v\n", err)
-		os.Exit(1)
-	}
-	if err := v.Set(args[0], args[1], args[2], args[3]); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to store credential: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Printf("Credential alias %q stored securely via Windows DPAPI.\n", args[0])
+	fmt.Println("Credential stored via Windows DPAPI. Start the daemon and authorize its exact tool, origin and resource.")
 }
 
 func run(ctx context.Context, command string, args []string) error {
@@ -624,7 +593,7 @@ func run(ctx context.Context, command string, args []string) error {
 		if *mode != "" && config.ExecutionMode(*mode) != cfg.Mode {
 			return fmt.Errorf("bridge cannot change the service execution mode")
 		}
-		data, err := os.ReadFile(filepath.Join(cfg.DataDir, "agent.token"))
+		data, err := localipc.ReadToken(cfg.DataDir, "agent")
 		if err != nil {
 			return fmt.Errorf("start persistent service before connecting MCP clients")
 		}
@@ -658,9 +627,14 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 		return fmt.Errorf("service bind failed (duplicate instance or occupied port): %w", err)
 	}
 	defer listener.Close()
-	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+	if err := localipc.EnsurePrivateDir(cfg.DataDir); err != nil {
 		return err
 	}
+	stateLock, err := instance.Acquire(filepath.Join(cfg.DataDir, "runtime.lock"), cfg.DatabasePath+".runtime.lock")
+	if err != nil {
+		return fmt.Errorf("service state unavailable: %w", err)
+	}
+	defer stateLock.Close()
 	adminToken, err := localipc.Token(cfg.DataDir, "mgmt")
 	if err != nil {
 		return err
@@ -720,17 +694,32 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	}
 	brk := broker.New(pol, prov, scan, appr, credentials)
 	brk.SetAuditStore(audit)
+	brk.RegisterProvider(githubprovider.New())
 	if cfg.Demo.Enabled {
 		brk.RegisterProvider(mockapi.New())
 	}
 	resolver := identity.NewResolver(cfg.Mode)
-	ac, err := durableContext(cfg.DataDir, resolver)
+	ac, err := durableWorkspaceContext(cfg.DataDir, resolver, cfg.WorkspaceID)
 	if err != nil {
 		return err
+	}
+	if cfg.Demo.Enabled {
+		if err := credentials.SetAuthority("mockapi-demo", vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: ac.ExpiresAt}); err != nil {
+			return err
+		}
 	}
 	proxyMgr := proxy.NewManager(prov)
 	proxyMgr.SetGuards(pol, scan)
 	proxyMgr.SetAuditStore(audit)
+	serverRegistry, err := proxy.NewServerRegistry(filepath.Join(cfg.DataDir, "mcp-servers.json"))
+	if err != nil {
+		return err
+	}
+	closeRegistered, err := proxy.LoadLocalRegistrations(serverRegistry, cfg.WorkspaceID, pol, proxyMgr)
+	if err != nil {
+		return err
+	}
+	defer closeRegistered()
 	if cfg.Demo.Enabled {
 		if newWorker == nil {
 			return fmt.Errorf("synthetic worker factory unavailable")
@@ -751,12 +740,22 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	mgmt := management.New(cfg, adminToken, pol, prov, appr, audit, credentials, replay.New(audit), ui)
 	mgmt.SetReadToken(readToken)
 	mgmt.SetRuntimeInfo(version, iso)
+	mgmt.SetRuntimeContext(ac, scan, serverRegistry.List())
+	graph := pipeline.NewSecurityGraph(5000)
+	if err := graph.AttachStore(audit.DB()); err != nil {
+		return fmt.Errorf("causal graph startup: %w", err)
+	}
+	monitor := pipeline.NewReferenceMonitor(resolver, pol, prov, scan, appr, brk, audit)
+	monitor.SetSecurityGraph(graph)
+	mgmt.SetSecurityGraph(graph)
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	mgmt.SetShutdown(cancel)
 	execution := &sync.Mutex{}
 	bridge := localipc.New(agentToken, ac, func(c context.Context, in io.Reader, out io.Writer, auth *identity.AuthorizationContext) error {
 		gw := gateway.New(cfg, resolver, pol, prov, scan, appr, brk, audit, proxyMgr)
+		gw.SetReferenceMonitor(monitor)
+		gw.SetRuntimeVersion(version)
 		gw.SetExecutionMutex(execution)
 		return gw.Serve(c, in, out, auth)
 	})
@@ -799,22 +798,34 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 // retains context identity and restores RESTRICTED exposure. This deliberately
 // trades availability for no exposure laundering after unexpected termination.
 func durableContext(dir string, resolver *identity.Resolver) (*identity.AuthorizationContext, error) {
+	return durableWorkspaceContext(dir, resolver, "workspace-default")
+}
+
+func durableWorkspaceContext(dir string, resolver *identity.Resolver, workspace string) (*identity.AuthorizationContext, error) {
 	path := filepath.Join(dir, "authorization-context.json")
 	ac := resolver.CreateConnectionContext("developer", "Local application principal")
+	ac.WorkspaceID = workspace
 	data, err := os.ReadFile(path)
 	if err == nil {
 		var saved struct {
-			ID string `json:"id"`
+			ID          string `json:"id"`
+			WorkspaceID string `json:"workspace_id"`
 		}
 		if json.Unmarshal(data, &saved) != nil || saved.ID == "" {
 			return nil, fmt.Errorf("invalid persisted authorization context")
+		}
+		if saved.WorkspaceID == "" {
+			saved.WorkspaceID = "workspace-default"
+		}
+		if saved.WorkspaceID != workspace {
+			return nil, fmt.Errorf("persisted context belongs to another workspace")
 		}
 		ac.ID = saved.ID
 		ac.ElevateTaint(identity.ClassRestricted)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	checkpoint, _ := json.Marshal(map[string]interface{}{"id": ac.ID, "restart_exposure": "restricted"})
+	checkpoint, _ := json.Marshal(map[string]interface{}{"id": ac.ID, "workspace_id": workspace, "restart_exposure": "restricted"})
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {

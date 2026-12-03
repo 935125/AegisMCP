@@ -1,23 +1,38 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Boxes, ShieldAlert, Cpu, HardDrive, Terminal } from 'lucide-react';
 import { SecurityStatus } from '../types';
+import { api } from '../services/api';
 
 interface WorkerManagementProps {
   status: SecurityStatus | null;
 }
 
 export const WorkerManagement: React.FC<WorkerManagementProps> = ({ status }) => {
+  const [inventory, setInventory] = useState<Awaited<ReturnType<typeof api.getMCPInventory>> | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => { api.getMCPInventory().then(setInventory).catch(err => setError(err instanceof Error ? err.message : 'Inventory unavailable')); }, []);
   return (
     <div className="p-6 space-y-6">
       <div>
         <h1 className="text-sm font-bold uppercase tracking-wider text-slate-100 flex items-center gap-2">
           <Boxes className="w-4 h-4 text-purple-400" />
-          Worker Supervision & Enforced Container Isolation
+          Managed tools and isolation status
         </h1>
         <p className="text-xs text-slate-400 mt-1">
-          Supervised native execution with sanitized environments (Broker Mode) or locked-down Linux containers (Enforce Mode).
+          Registry entries below were loaded and validated by the running daemon. Cooperative execution does not provide native network isolation.
         </p>
       </div>
+
+      <section className="bg-navy-900 border border-charcoal-700 rounded p-4 space-y-3 text-xs" aria-label="Active MCP inventory">
+        <h2 className="font-bold">Active MCP inventory</h2>
+        {error && <p role="alert" className="text-red-300">{error}</p>}
+        {inventory?.servers.map(server => <div key={server.name} className="border border-charcoal-700 rounded p-3 space-y-1">
+          <p className="text-blue-300 font-bold">{server.name}</p><p>Workspace: {server.workspace_id} · {server.transport} · {server.isolation_requirement}</p>
+          <p>Tools: {server.tool_manifest.map(tool => tool.name).join(', ')}</p><p className="font-mono break-all">Schema: {server.schema_fingerprint}</p>
+        </div>)}
+        {inventory?.providers.map(provider => <p key={provider.name}>{provider.name}: {provider.tool} · {provider.origin} · credential authority required</p>)}
+        {inventory?.servers.length === 0 && <p>No persisted local worker registrations are active.</p>}
+      </section>
 
       {/* Isolation Status Banner */}
       <div className="bg-navy-900 border border-charcoal-700 rounded p-5 space-y-3">
@@ -32,7 +47,7 @@ export const WorkerManagement: React.FC<WorkerManagementProps> = ({ status }) =>
               {status?.docker ? (
                 <span className="text-emerald-400">Available</span>
               ) : (
-                <span className="text-red-400">Not Installed</span>
+                <span className="text-red-400">Not detected</span>
               )}
             </div>
           </div>
@@ -43,7 +58,7 @@ export const WorkerManagement: React.FC<WorkerManagementProps> = ({ status }) =>
               {status?.wsl ? (
                 <span className="text-emerald-400">Available</span>
               ) : (
-                <span className="text-red-400">Not Installed</span>
+                <span className="text-red-400">Not detected</span>
               )}
             </div>
           </div>
@@ -64,7 +79,7 @@ export const WorkerManagement: React.FC<WorkerManagementProps> = ({ status }) =>
       {/* Isolation Guard Details */}
       <div className="bg-charcoal-900 border border-charcoal-700 rounded p-4 font-mono text-xs space-y-3">
         <div className="text-slate-200 font-bold uppercase text-[11px]">
-          Enforce Mode Specification (Locked-Down Linux Container)
+          Container isolation specification (not activated)
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-slate-400 text-[11px]">

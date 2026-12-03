@@ -1,9 +1,14 @@
+//go:build windows
+
 package enforcer_test
 
 import (
 	"context"
 	"os"
+	"os/exec"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/intern_ali/aegismcp/internal/enforcer"
 	"github.com/intern_ali/aegismcp/internal/identity"
@@ -25,8 +30,16 @@ func TestEnforcerLifecycleCooperative(t *testing.T) {
 		t.Fatalf("Install failed: %v", err)
 	}
 
-	// 2. Register current running process
-	p := identity.CurrentProcessIdentity()
+	// A trusted waiting fixture is supervised; never assign the test runner to
+	// a kill-on-close job, and never claim this post-launch API is a sandbox.
+	child := exec.Command(os.Args[0], "-test.run=^TestSupervisionChildFixture$")
+	child.Env = append(os.Environ(), "AEGIS_SUPERVISION_FIXTURE=1")
+	child.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Process.Kill()
+	p := identity.ProcessIdentity{PID: child.Process.Pid, ExecutablePath: os.Args[0]}
 	if err := enf.RegisterProcess(ctx, p); err != nil {
 		t.Fatalf("RegisterProcess failed: %v", err)
 	}
@@ -42,8 +55,8 @@ func TestEnforcerLifecycleCooperative(t *testing.T) {
 	if st.Mode != enforcer.ModeCooperative {
 		t.Errorf("expected ModeCooperative, got %v", st.Mode)
 	}
-	if len(st.MonitoredPIDs) != 1 || st.MonitoredPIDs[0] != os.Getpid() {
-		t.Errorf("expected current PID %d in monitored list, got %v", os.Getpid(), st.MonitoredPIDs)
+	if len(st.MonitoredPIDs) != 1 || st.MonitoredPIDs[0] != child.Process.Pid {
+		t.Errorf("expected managed child PID in monitored list, got %v", st.MonitoredPIDs)
 	}
 
 	if st.SupervisionMechanism == "" {
@@ -57,10 +70,25 @@ func TestEnforcerLifecycleCooperative(t *testing.T) {
 	if err := enf.Remove(ctx); err != nil {
 		t.Fatalf("Remove failed: %v", err)
 	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job removal did not terminate managed child")
+	}
 	stAfter, _ := enf.Status(ctx)
 	if stAfter.Active {
 		t.Error("expected enforcer to be inactive after Remove")
 	}
+}
+
+func TestSupervisionChildFixture(t *testing.T) {
+	if os.Getenv("AEGIS_SUPERVISION_FIXTURE") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+	os.Exit(0)
 }
 
 func TestEnforcerRefusesEnforcedModeWithoutAdmin(t *testing.T) {
@@ -74,7 +102,7 @@ func TestEnforcerRefusesEnforcedModeWithoutAdmin(t *testing.T) {
 	err := enf.Install(ctx, policy)
 	// In standard non-elevated user execution, this must fail closed honestly
 	if err == nil {
-		t.Log("Note: running with Administrator privileges; Enforce mode accepted")
+		t.Fatal("unimplemented OS enforcement accepted")
 	} else {
 		if !hasSubstring(err.Error(), "ENFORCEMENT_UNAVAILABLE") {
 			t.Errorf("expected ENFORCEMENT_UNAVAILABLE error, got: %v", err)

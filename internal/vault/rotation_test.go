@@ -1,54 +1,68 @@
 package vault_test
 
 import (
-	"testing"
-
 	"github.com/intern_ali/aegismcp/internal/vault"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestBrokerManagerRotationAndScope(t *testing.T) {
+	const initial = "MOCK_ROTATION_INITIAL_NONFUNCTIONAL"
+	const rotated = "MOCK_ROTATION_REPLACEMENT_NONFUNCTIONAL"
 	v := vault.NewMemoryVault()
-	_ = v.Set("github", "github", "api.github.com", "ghp_initial_mock_token_fixture_1234567890")
-
+	if err := v.Set("github", "github", "issue.create", initial); err != nil {
+		t.Fatal(err)
+	}
 	bm := vault.NewBrokerManager(v)
-
-	// 1. Valid resolution matching scope
-	sec, err := bm.ResolveOpaqueHandle("aegis_vault_github", "api.github.com", "developer", "aegis_publish_issue")
+	// This legacy API is deliberately no longer a source of credentials.
+	for _, host := range []string{"api.github.com", "malicious-destination.invalid"} {
+		if value, err := bm.ResolveOpaqueHandle("aegis_vault_github", host, "developer", "aegis_publish_issue"); err == nil || value != "" {
+			t.Fatal("legacy caller assertions acquired a credential")
+		}
+	}
+	if v.ResolutionCount() != 0 {
+		t.Fatal("legacy resolver reached vault lookup")
+	}
+	grant := vault.Authority{Principal: "developer", ContextID: "fixture-context", WorkspaceID: "fixture-workspace", Tool: "aegis_publish_issue", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour)}
+	if err := v.SetAuthority("github", grant); err != nil {
+		t.Fatal(err)
+	}
+	use := vault.CredentialUse{Principal: grant.Principal, ContextID: grant.ContextID, WorkspaceID: grant.WorkspaceID, Tool: grant.Tool, Provider: "github", Action: "issue.create", Scope: "issue.create", Origin: grant.Origin, Resource: "owner/repo", ExecutionID: "synthetic-rotation-execution", ArgsDigest: strings.Repeat("0", 64), PolicyVersion: 1, ExpiresAt: time.Now().Add(time.Minute)}
+	meta, err := v.GetMetadata("github")
 	if err != nil {
-		t.Fatalf("ResolveOpaqueHandle failed: %v", err)
+		t.Fatal(err)
 	}
-	if sec != "ghp_initial_mock_token_fixture_1234567890" {
-		t.Errorf("secret mismatch: got %q", sec)
+	use.Version = meta.Version
+	if value, err := v.ResolveForUse("github", use); err != nil || value != initial {
+		t.Fatal("complete initial authority failed")
 	}
-
-	// 2. Scope mismatch rejected
-	_, err = bm.ResolveOpaqueHandle("aegis_vault_github", "malicious-destination.com", "developer", "aegis_publish_issue")
-	if err == nil {
-		t.Fatal("SECURITY FAILURE: credential injected into out-of-scope destination")
+	denied := use
+	denied.Origin = "https://other.invalid"
+	if _, err := v.ResolveForUse("github", denied); err == nil {
+		t.Fatal("out-of-scope destination acquired credential")
 	}
-
-	// 3. Rotation
-	newSecret := "ghp_rotated_mock_token_fixture_0987654321"
-	if err := bm.Rotate("github", newSecret); err != nil {
-		t.Fatalf("Rotate failed: %v", err)
+	if err := bm.Rotate("github", rotated); err != nil {
+		t.Fatal(err)
 	}
-	secRotated, _ := bm.ResolveOpaqueHandle("aegis_vault_github", "api.github.com", "developer", "aegis_publish_issue")
-	if secRotated != newSecret {
-		t.Errorf("rotated secret mismatch: got %q, want %q", secRotated, newSecret)
+	if _, err := v.ResolveForUse("github", use); err == nil {
+		t.Fatal("rotation preserved stale credential version")
 	}
-
-	// 4. Revocation
-	if err := bm.Revoke("github", "Token suspected compromised"); err != nil {
-		t.Fatalf("Revoke failed: %v", err)
+	meta, err = v.GetMetadata("github")
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err = bm.ResolveOpaqueHandle("aegis_vault_github", "api.github.com", "developer", "aegis_publish_issue")
-	if err == nil {
-		t.Fatal("SECURITY FAILURE: revoked credential was resolved")
+	use.Version = meta.Version
+	if value, err := v.ResolveForUse("github", use); err != nil || value != rotated {
+		t.Fatal("version-bound rotated credential unavailable")
 	}
-
-	// 5. Usage history verified
-	history := bm.UsageHistory()
-	if len(history) < 3 {
-		t.Errorf("expected at least 3 usage events in history, got %d", len(history))
+	if err := bm.Revoke("github", "synthetic administrative revocation"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.ResolveForUse("github", use); err == nil {
+		t.Fatal("revoked credential resolved")
+	}
+	if len(bm.UsageHistory()) != 2 {
+		t.Fatal("legacy denial evidence missing")
 	}
 }

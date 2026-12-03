@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/intern_ali/aegismcp/internal/config"
 	"github.com/intern_ali/aegismcp/internal/identity"
@@ -21,18 +22,16 @@ import (
 
 // Token loads or atomically creates a role-specific bearer token. Never log its value.
 func Token(dir, role string) (string, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if !validTokenRole(role) {
+		return "", fmt.Errorf("localipc: invalid token role")
+	}
+	if err := EnsurePrivateDir(dir); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, role+".token")
-	data, err := os.ReadFile(path)
+	f, err := openPrivateToken(path, false)
 	if err == nil {
-		value := strings.TrimSpace(string(data))
-		decoded, e := hex.DecodeString(value)
-		if e != nil || len(decoded) != 32 {
-			return "", fmt.Errorf("localipc: invalid %s token file", role)
-		}
-		return value, nil
+		return readToken(f)
 	}
 	if !os.IsNotExist(err) {
 		return "", err
@@ -42,7 +41,7 @@ func Token(dir, role string) (string, error) {
 		return "", err
 	}
 	value := hex.EncodeToString(raw)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err = openPrivateToken(path, true)
 	if os.IsExist(err) {
 		return Token(dir, role)
 	}
@@ -59,6 +58,39 @@ func Token(dir, role string) (string, error) {
 	}
 	if err := f.Close(); err != nil {
 		return "", err
+	}
+	return value, nil
+}
+
+func validTokenRole(role string) bool {
+	return role == "mgmt" || role == "mgmt-read" || role == "agent"
+}
+
+// ReadToken never creates credentials or repairs an unsafe existing file.
+func ReadToken(dir, role string) (string, error) {
+	if !validTokenRole(role) {
+		return "", fmt.Errorf("localipc: invalid token role")
+	}
+	if err := checkPrivateDir(dir); err != nil {
+		return "", err
+	}
+	f, err := openPrivateToken(filepath.Join(dir, role+".token"), false)
+	if err != nil {
+		return "", err
+	}
+	return readToken(f)
+}
+
+func readToken(f *os.File) (string, error) {
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 66))
+	if err != nil {
+		return "", err
+	}
+	value := strings.TrimSpace(string(data))
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) != 32 || len(data) > 65 {
+		return "", fmt.Errorf("localipc: invalid token file")
 	}
 	return value, nil
 }
@@ -143,6 +175,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	http.NewResponseController(w).Flush()
+	// BaseContext cancellation must also wake a stream blocked on network I/O.
+	// Checking ctx only between MCP frames cannot interrupt an idle body read.
+	controller := http.NewResponseController(w)
+	stopCancellation := context.AfterFunc(r.Context(), func() {
+		_ = controller.SetReadDeadline(time.Now())
+		_ = controller.SetWriteDeadline(time.Now())
+		_ = r.Body.Close()
+	})
+	defer stopCancellation()
 	_ = h.Serve(r.Context(), r.Body, flushWriter{w}, h.Context)
 }
 

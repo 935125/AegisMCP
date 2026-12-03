@@ -106,6 +106,10 @@ func (s *Store) AncestorsForContext(id, contextID string) ([]*Object, error) {
 func (s *Store) Expire() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.expireLocked()
+}
+
+func (s *Store) expireLocked() int {
 	var expired []string
 	// A single cutoff is necessary for closed-subgraph deletion. Checking a
 	// different time per node could retain a child just before expiry and
@@ -135,7 +139,13 @@ func (s *Store) Expire() int {
 		}
 	}
 	for _, id := range expired {
-		s.contentBytes -= len(s.content[id])
+		hash := s.objects[id].ContentHash
+		s.blobRefs[hash]--
+		if s.blobRefs[hash] == 0 {
+			s.contentBytes -= len(s.blobs[hash])
+			delete(s.blobRefs, hash)
+			delete(s.blobs, hash)
+		}
 		delete(s.objects, id)
 		delete(s.content, id)
 		delete(s.depth, id)

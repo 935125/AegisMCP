@@ -28,7 +28,7 @@ export const Settings: React.FC<SettingsProps> = ({ status }) => {
           <div>Platform: <span className="text-slate-100">{status?.platform || 'Unavailable'}</span></div>
           <div>Execution Mode: <span className="text-emerald-400 uppercase font-bold">{status?.mode || 'Unavailable'}</span></div>
           <div>Audit DB: <span className="text-slate-100">SQLite (modernc.org/sqlite)</span></div>
-          <div>Audit Persistence: <span className="text-emerald-400">{status?.audit_available ? 'Available' : 'Unavailable'}</span></div>
+          <div>Audit Persistence: <span className={status?.audit_available ? 'text-slate-100' : 'text-amber-400'}>{status?.audit_available ? 'Store attached; integrity is a separate check' : 'Unavailable'}</span></div>
           <div>Management Port: <span className="text-slate-100">{status?.management_port || 'Unavailable'}</span></div>
         </div>
       </div>

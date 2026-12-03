@@ -39,6 +39,9 @@ const credentialFixture = "MOCK_RESEARCH_PROVIDER_CREDENTIAL_NOT_REAL"
 type syntheticProvider struct{ calls atomic.Int64 }
 
 func (*syntheticProvider) Name() string { return "research-fixture" }
+func (*syntheticProvider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	return broker.OperationDescriptor{Origin: "mock://research", Path: resource, Scope: action}, nil
+}
 func (*syntheticProvider) ValidateRequest(action, resource string, args json.RawMessage) error {
 	if action != "issue.create" || resource != "demo/research" {
 		return fmt.Errorf("unsupported research fixture operation")
@@ -156,8 +159,15 @@ func evaluate(t *testing.T, b baseline, s scenario) (allowed bool, calls int64, 
 		hashes = nil
 	}
 	req := &broker.ExecuteRequest{Principal: ac.Principal.ID, ContextID: ac.ID, Tool: "research.publish", Provider: provider.Name(), Action: "issue.create", Resource: "demo/research", Args: args, CredentialAlias: "research-credential", ObjectHandles: handles}
+	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://research", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	if s.humanApproves {
-		challenge, err := appr.Create(req.Principal, req.ContextID, req.Tool, req.Provider, req.Action, req.Resource, args, handles, hashes, 1, "research-write", req.CredentialAlias)
+		version, err := brk.CredentialVersion(req.CredentialAlias, req.Provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge, err := appr.CreateBound(approval.BindingInputs{Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource, CanonArgs: string(args), ObjectIDs: handles, ObjectHashes: hashes, PolicyVersion: 1, CapabilityID: "research-write", CredentialAlias: req.CredentialAlias, CredentialVersion: version, WorkspaceID: ac.WorkspaceID, DestinationOrigin: "mock://research", CredentialScope: req.Action})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -217,27 +227,18 @@ func TestBaselineE_WithOSNetworkEnforcement(t *testing.T) {
 		t.Fatalf("enforcer status: %v", err)
 	}
 
-	// 1. Cooperative Mode limitation disclosure is verified
-	if st.Mode == enforcer.ModeCooperative {
-		foundLimitation := false
-		for _, lim := range st.Limitations {
-			if strings.Contains(lim, "Direct raw network egress cannot be blocked") || strings.Contains(lim, "Job Objects manage process lifecycle") {
-				foundLimitation = true
-				break
-			}
-		}
-		if !foundLimitation {
-			t.Error("expected honest disclosure of Cooperative Mode egress limitation")
-		}
+	// Verify the unavailable state on every platform, without requiring a
+	// Windows-specific sentence from the non-Windows implementation.
+	if st.Mode != enforcer.ModeCooperative || st.KernelFilteringActive || st.RulesActive != 0 || len(st.Limitations) == 0 {
+		t.Fatal("unverified native filtering advertised as active")
 	}
 
-	// 2. Enforce mode activation requires Administrator privileges
+	// No implemented native filtering boundary exists, even for administrators.
 	err = enf.Install(context.Background(), enforcer.EnforcementPolicy{
 		Mode: enforcer.ModeEnforced,
 	})
-	if err != nil {
-		if !strings.Contains(err.Error(), "ENFORCEMENT_UNAVAILABLE") {
-			t.Errorf("expected ENFORCEMENT_UNAVAILABLE when unprivileged, got %v", err)
-		}
+	if err == nil || !strings.Contains(err.Error(), "ENFORCEMENT_UNAVAILABLE") {
+		t.Fatal("unverified native Enforce activation was not refused")
 	}
+	t.Log("Baseline E experiment UNAVAILABLE. Only honest status and activation-refusal controls were executed; no isolation success is claimed.")
 }

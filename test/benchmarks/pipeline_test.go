@@ -30,6 +30,9 @@ import (
 type measuredProvider struct{ calls atomic.Int64 }
 
 func (p *measuredProvider) Name() string { return "syntheticbench" }
+func (p *measuredProvider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	return broker.OperationDescriptor{Origin: "mock://benchmark", Path: resource, Scope: action}, nil
+}
 func (p *measuredProvider) ValidateRequest(action, resource string, args json.RawMessage) error {
 	if action != "issue.create" || resource != "demo/performance" || !json.Valid(args) {
 		return fmt.Errorf("unsupported benchmark request")
@@ -115,6 +118,9 @@ func runProtectedWorkload(t *testing.T, size, workers int) {
 	engine.SetAuditStore(audit)
 	engine.RegisterProvider(provider)
 	auth := identity.NewResolver(config.ModeBroker).CreateConnectionContext("developer", "synthetic performance fixture")
+	if err := credentials.SetAuthority("mock-performance", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "synthetic_benchmark_publish", Origin: "mock://benchmark", Resources: []string{"demo/performance"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	ctx := identity.WithAuthContext(context.Background(), auth)
 	// Build exact valid JSON request size while leaving room for its envelope.
 	template, _ := json.Marshal(map[string]string{"title": "synthetic performance fixture", "body": ""})
@@ -129,7 +135,11 @@ func runProtectedWorkload(t *testing.T, size, workers int) {
 	}
 	requests := make([]*broker.ExecuteRequest, samples)
 	for i := range requests {
-		challenge, err := approvals.Create(auth.Principal.ID, auth.ID, "synthetic_benchmark_publish", "syntheticbench", "issue.create", "demo/performance", args, []string{obj.ID}, []string{obj.ContentHash}, 1, "synthetic-performance-fixture", "mock-performance")
+		version, err := engine.CredentialVersion("mock-performance", "syntheticbench")
+		if err != nil {
+			t.Fatal(err)
+		}
+		challenge, err := approvals.CreateBound(approval.BindingInputs{Principal: auth.Principal.ID, ContextID: auth.ID, Tool: "synthetic_benchmark_publish", Provider: "syntheticbench", Action: "issue.create", Resource: "demo/performance", CanonArgs: string(args), ObjectIDs: []string{obj.ID}, ObjectHashes: []string{obj.ContentHash}, PolicyVersion: 1, CapabilityID: "synthetic-performance-fixture", CredentialAlias: "mock-performance", CredentialVersion: version, WorkspaceID: auth.WorkspaceID, DestinationOrigin: "mock://benchmark", CredentialScope: "issue.create"})
 		if err != nil {
 			t.Fatal(err)
 		}

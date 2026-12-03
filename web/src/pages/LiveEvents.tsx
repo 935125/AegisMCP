@@ -33,7 +33,7 @@ export const LiveEvents: React.FC<LiveEventsProps> = ({ events }) => {
             Live Security Audit Trail
           </h1>
           <p className="text-xs text-slate-400">
-            Append-only, SHA-256 hash-chained telemetry with zero credential leakage.
+            Recent SHA-256 hash-chained audit records. Authorization decisions and execution outcomes are separate events.
           </p>
         </div>
 
@@ -104,8 +104,8 @@ export const LiveEvents: React.FC<LiveEventsProps> = ({ events }) => {
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[11px] text-slate-400">
                       <div>Principal: <span className="text-slate-200">{ev.principal}</span></div>
                       <div>Context ID: <span className="text-slate-200 truncate">{ev.context_id || 'none'}</span></div>
-                      <div>Policy Version: <span className="text-blue-300">v{ev.policy_version || 1}</span></div>
-                      <div>Mode: <span className="text-slate-200 uppercase">{ev.execution_mode || 'broker'}</span></div>
+                      <div>Policy Version: <span className="text-blue-300">{ev.policy_version ? `v${ev.policy_version}` : 'Not recorded'}</span></div>
+                      <div>Mode: <span className="text-slate-200 uppercase">{ev.execution_mode || 'Not recorded'}</span></div>
                     </div>
 
                     {ev.redacted_reason && (

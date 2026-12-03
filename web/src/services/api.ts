@@ -5,6 +5,8 @@ import {
   PolicyData,
   CredentialMetadata,
   ProvenanceObject,
+  CausalGraph,
+  IncidentTrace,
 } from '../types';
 
 // Administrative material stays in memory and is cleared on reload.
@@ -38,6 +40,9 @@ async function fetchWithAuth<T>(url: string, options: RequestInit = {}): Promise
 }
 
 export const api = {
+  getMCPInventory: () => fetchWithAuth<{ servers: Array<{ name: string; workspace_id: string; schema_fingerprint: string; transport: string; isolation_requirement: string; tool_manifest: Array<{ name: string }> }>; providers: Array<{ name: string; tool: string; origin: string }> }>('/api/v1/mcp'),
+  getGraph: () => fetchWithAuth<CausalGraph>('/api/v1/graph'),
+  getIncident: (id: string) => fetchWithAuth<IncidentTrace>(`/api/v1/incident/${encodeURIComponent(id)}`),
   getHealth: () => fetchWithAuth<{ status: string; time: string }>('/api/v1/health'),
   getStatus: () => fetchWithAuth<SecurityStatus>('/api/v1/status'),
   getEvents: (eventType?: string, principal?: string) => {

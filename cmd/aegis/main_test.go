@@ -19,16 +19,24 @@ import (
 	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/isolation"
 	"github.com/intern_ali/aegismcp/internal/localipc"
+	"github.com/intern_ali/aegismcp/internal/pipeline"
 	"github.com/intern_ali/aegismcp/internal/telemetry"
 )
 
 func serviceFixture(t *testing.T) (*config.Config, func()) {
+	return configuredServiceFixture(t, nil)
+}
+
+func configuredServiceFixture(t *testing.T, configure func(*config.Config)) (*config.Config, func()) {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DataDir = t.TempDir()
 	cfg.PolicyFile = filepath.Join(cfg.DataDir, "policy.yaml")
 	cfg.DatabasePath = filepath.Join(cfg.DataDir, "audit.db")
 	cfg.Demo.Enabled = true
+	if configure != nil {
+		configure(cfg)
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +251,25 @@ func TestDaemonEndToEnd(t *testing.T) {
 		t.Fatal("reconnect or context substitution cleared exposure")
 	}
 	second.close(t)
+	// Management must observe the same graph used by every MCP connection.
+	graphReq, err := http.NewRequest(http.MethodGet, baseURL(cfg)+"/api/v1/graph", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graphReq.Header.Set("Authorization", "Bearer "+string(admin))
+	graphResp, err := http.DefaultClient.Do(graphReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var liveGraph struct {
+		Nodes []pipeline.GraphNode `json:"nodes"`
+		Edges []pipeline.GraphEdge `json:"edges"`
+	}
+	decodeErr := json.NewDecoder(graphResp.Body).Decode(&liveGraph)
+	graphResp.Body.Close()
+	if decodeErr != nil || graphResp.StatusCode != http.StatusOK || len(liveGraph.Nodes) == 0 || len(liveGraph.Edges) == 0 {
+		t.Fatal("management is disconnected from production graph")
+	}
 	proposal, _ := json.Marshal(map[string]string{"yaml": "version: 2\ndefault: deny\ncapabilities: []\n"})
 	report := human("/api/v1/replay", proposal)
 	if report["total_events"].(float64) == 0 {
@@ -267,6 +294,14 @@ func TestDaemonEndToEnd(t *testing.T) {
 	}
 	if ok, err := audit.VerifyIntegrity(context.Background()); err != nil || !ok {
 		t.Fatal("audit integrity failed")
+	}
+	recoveredGraph := pipeline.NewSecurityGraph(5000)
+	if err := recoveredGraph.AttachStore(audit.DB()); err != nil {
+		t.Fatal(err)
+	}
+	nodes, edges := recoveredGraph.Query(200)
+	if len(nodes) < len(liveGraph.Nodes) || len(edges) == 0 {
+		t.Fatal("production graph lost committed evidence across shutdown")
 	}
 	audit.Close()
 	resolver := identity.NewResolver(cfg.Mode)

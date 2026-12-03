@@ -1,13 +1,40 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { GitBranch, Shield, Database } from 'lucide-react';
 import { api } from '../services/api';
-import { ProvenanceObject } from '../types';
+import { CausalGraph, IncidentTrace, ProvenanceObject } from '../types';
 
 export const FlowGraph: React.FC = () => {
   const [handleInput, setHandleInput] = useState('');
   const [objects, setObjects] = useState<ProvenanceObject[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [causal, setCausal] = useState<CausalGraph>({ nodes: [], edges: [] });
+  const [graphError, setGraphError] = useState<string | null>(null);
+  const [incident, setIncident] = useState<IncidentTrace | null>(null);
+  const [graphLoading, setGraphLoading] = useState(false);
+
+  const refreshGraph = async () => {
+    setGraphLoading(true);
+    setGraphError(null);
+    try { setCausal(await api.getGraph()); }
+    catch (err) { setCausal({ nodes: [], edges: [] }); setGraphError(err instanceof Error ? err.message : 'Graph unavailable'); }
+    finally { setGraphLoading(false); }
+  };
+  useEffect(() => { void refreshGraph(); }, []);
+  const inspectIncident = async (id: string) => {
+    setIncident(null);
+    try { setIncident(await api.getIncident(id)); setGraphError(null); }
+    catch (err) { setGraphError(err instanceof Error ? err.message : 'Incident unavailable'); }
+  };
+  const graphNodes = (causal.nodes || []).slice(0, 30);
+  const columns: Record<string, number> = { AGENT: 0, CONTEXT: 1, DATA_OBJECT: 1, TOOL: 2, DESTINATION: 3, DECISION: 4 };
+  const rows: Record<number, number> = {};
+  const positions = new Map(graphNodes.map(node => {
+    const column = columns[node.type] ?? 0;
+    const row = rows[column] ?? 0; rows[column] = row + 1;
+    return [node.id, { x: 110 + column * 220, y: 45 + row * 65 }];
+  }));
+  const graphHeight = Math.max(160, ...Object.values(rows).map(count => count * 65 + 30));
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,6 +81,47 @@ export const FlowGraph: React.FC = () => {
           ancestor transformations, and classification inheritance across tools.
         </p>
       </div>
+
+      <section className="bg-navy-900 border border-charcoal-700 rounded p-4 space-y-3" aria-label="Persistent causal graph">
+        <div className="flex items-center justify-between">
+          <h2 className="text-xs font-bold text-slate-200">Observed security operations</h2>
+          <button className="text-xs text-blue-300 disabled:opacity-50" disabled={graphLoading} onClick={() => void refreshGraph()}>
+            {graphLoading ? 'Loading graph...' : 'Refresh graph'}
+          </button>
+        </div>
+        <p className="text-xs text-slate-400">Persisted runtime relationships. A requested destination does not prove transmission. Showing up to 30 of {causal.nodes?.length || 0} retrieved nodes.</p>
+        {graphError && <p role="alert" className="text-xs text-red-300">{graphError}</p>}
+        {graphNodes.length > 0 ? <div className="overflow-auto">
+          <svg viewBox={`0 0 1100 ${graphHeight}`} className="min-w-[800px] w-full" role="img" aria-label="Observed causal relationships">
+            <defs><marker id="causal-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8" fill="#64748b" /></marker></defs>
+            {(causal.edges || []).map((edge, index) => {
+              const from = positions.get(edge.from), to = positions.get(edge.to);
+              return from && to ? <line key={index} x1={from.x + 90} y1={from.y} x2={to.x - 95} y2={to.y} stroke="#64748b" strokeDasharray={edge.type === 'INFERRED' ? '4 4' : undefined} markerEnd="url(#causal-arrow)"><title>{edge.relation} ({edge.type})</title></line> : null;
+            })}
+            {graphNodes.map(node => {
+              const position = positions.get(node.id)!;
+              return <g key={node.id} transform={`translate(${position.x},${position.y})`}>
+                <title>{node.label} — {node.metadata?.execution_state || node.type}</title>
+                <rect x="-95" y="-21" width="190" height="42" rx="5" fill="#0f172a" stroke={node.metadata?.allowed === false ? '#f87171' : '#60a5fa'} />
+                <text y="-3" textAnchor="middle" fill="#94a3b8" fontSize="9">{node.type}</text>
+                <text y="11" textAnchor="middle" fill="#e2e8f0" fontSize="10">{node.label.length > 27 ? node.label.slice(0, 24) + '...' : node.label}</text>
+              </g>;
+            })}
+          </svg>
+        </div> : !graphLoading && <p className="text-xs text-slate-500">No runtime graph records are available.</p>}
+        <div className="flex flex-wrap gap-2">
+          {graphNodes.filter(node => node.type === 'DECISION' && node.metadata?.execution_state === 'DENIED').map(node => (
+            <button key={node.id} className="text-xs text-red-300 border border-red-900 rounded px-2 py-1"
+              onClick={() => void inspectIncident(node.id.slice(4))}>Inspect {node.metadata?.code || 'denial'}</button>
+          ))}
+        </div>
+        {incident && <div className="text-xs text-slate-300 space-y-1" aria-label="Incident reconstruction">
+          <p className="font-mono break-all">{incident.operation_id}</p>
+          <p>{incident.explanation}</p>
+          <p>Requested destination: {incident.requested_destination || 'None recorded'}</p>
+          <p>Credential use: {incident.credential_accessed ? 'Confirmed' : 'No confirmed use'} · Transmission: {incident.request_transmitted ? 'Confirmed' : 'No confirmed transmission'}</p>
+        </div>}
+      </section>
 
       {/* Handle Search Bar */}
       <form onSubmit={handleLookup} className="flex gap-2 max-w-xl">

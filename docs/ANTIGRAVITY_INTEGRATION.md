@@ -1,150 +1,61 @@
-# AegisMCP 6.0 — Google Antigravity IDE Integration Guide
+﻿# Antigravity and MCP integration
 
-## 1. Overview & Architecture
+Status: **ANTIGRAVITY_IDE_INTEGRATION_UNVERIFIED**. The automated executable/browser fixture uses the official TypeScript MCP SDK. It does not control or prove behavior of the installed Antigravity IDE.
 
-AegisMCP 6.0 integrates natively with **Google Antigravity IDE** and standard Model Context Protocol (MCP) clients by acting as a local security reference monitor and credential broker.
+AegisMCP implements the legacy MCP lifecycle through revision 2025-11-25. Modern 2026 lifecycle support is not implemented. A compatible client must accept the negotiated legacy revision. See the [official protocol lifecycle documentation](https://go.sdk.modelcontextprotocol.io/protocol/).
 
-```text
-+-----------------------------------------------------------------------------------+
-|  GOOGLE ANTIGRAVITY IDE / AI CODING ASSISTANT                                     |
-|  - Agent runs prompts and tool calls                                              |
-|  - Connects to AegisMCP via stdio MCP JSON-RPC 2.0 transport                      |
-+-----------------------------------------------------------------------------------+
-                                   │  (stdio JSON-RPC frames: stdin/stdout)
-                                   ▼
-+-----------------------------------------------------------------------------------+
-|  AEGISMCP 6.0 RUNTIME (Reference Monitor & Gateway)                               |
-|  - Identity Resolution -> Context Taint Tracking                                  |
-|  - Capability Authorization (Default-Deny)                                        |
-|  - Information Flow Control (Join-Semilattice Monotonicity)                       |
-|  - Deterministic Context-Aware DLP Scanner                                        |
-|  - Request-Bound Human Approval Challenges                                        |
-|  - SQLite Persistent Causal Security Graph & Hash-Chained Telemetry               |
-+-----------------------------------------------------------------------------------+
-             │                                              │
-             ▼                                              ▼
-+-----------------------------+               +-------------------------------------+
-|  TRUSTED BROKER & VAULT     |               |  DOWNSTREAM MCP WORKER PROXIES      |
-|  - Windows DPAPI Vault      |               |  - Strict Namespacing (<wk>__<tool>)|
-|  - Scoped Credential Leasing|               |  - SHA-256 Schema Drift Prevention  |
-|  - SSRF-Hardened Egress     |               |  - Workspace-Confined Filesystem    |
-|  - Providers (GitHub, etc.) |               |  - Read-Only SQLite Worker          |
-+-----------------------------+               +-------------------------------------+
-```
+## Isolated synthetic onboarding
 
----
+From the repository root, build and start a dedicated demonstration runtime:
 
-## 2. Guided 8-Step Developer Onboarding Flow
-
-### Step 1: Start the Local AegisMCP Service
-Launch the background daemon using PowerShell:
 ```powershell
-.\scripts\Start-Aegis.ps1 -Mode broker
+.\scripts\Build-Aegis.ps1
+$state = Join-Path (Get-Location) 'artifacts\antigravity-demo'
+.\scripts\Start-Aegis.ps1 -Mode broker -Demo -DataDir $state
+$config = Join-Path $state 'config.yaml'
+.\bin\aegis.exe config check --config $config
+.\bin\aegis.exe mcp config --config $config
 ```
-Or directly via the CLI:
+
+The last command prints a credential-free entry containing this executable and the selected configuration. It does not edit any IDE file. Preserve all existing entries when merging it.
+
+Google documents custom IDE server configuration through the agent side-panel menu, **MCP Servers → Manage MCP Servers → View raw config**. Its current documentation identifies global and workspace `mcp_config.json` locations. Use the location shown by your installed client and preserve its existing contents. [Official Antigravity MCP setup](https://antigravity.google/docs/ide-mcp).
+
+The dashboard address is printed by startup. Open this synthetic directory's `mgmt.token` in your editor and enter it manually into the dashboard. Do not put that token or the separate agent token in IDE JSON or screenshots. The bridge reads its own local transport token from the chosen configuration's directory.
+
+## Manual verification that remains required
+
+1. Record the executable version/source, IDE version and chosen configuration path without token values.
+2. Reload the AegisMCP server in the IDE. Inspect its actual connection log and negotiated protocol; do not assume registration establishes connectivity.
+3. Discover tools and confirm `aegis_approve` and policy-activation tools are absent.
+4. Call `aegis_read_document` with `resource: "demo/public-document"`. Keep its returned handle.
+5. Call `aegis_publish_issue` with that handle and `destination: "demo/repo"`. Confirm it returns an approval challenge without execution.
+6. Review the exact challenge in the independently authenticated dashboard and approve it there.
+7. Repeat the original publication with the exact `challenge_id`. Confirm a synthetic publication event; repeat again and confirm replay denial.
+8. Read `demo/confidential-document`, transform its handle using `redact` with a literal from that synthetic document, and confirm the derived classification stays Confidential.
+9. Attempt to publish the derived handle. Confirm denial and inspect the audit, graph and Network Inspector. A mock success is not network transmission.
+10. Reconnect and restart using the same directory; inspect persisted provenance/audit and conservative exposure. Capture only sanitized evidence.
+11. Explicitly record which IDE operations traversed AegisMCP. Native IDE tools, shell commands and model-provider connections remain outside the boundary.
+
 ```powershell
-.\bin\aegis.exe up --mode broker
+.\scripts\Stop-Aegis.ps1 -DataDir $state
 ```
-*Output confirms listener on `127.0.0.1:8787` and generates local session tokens in `C:\Users\<user>\.aegismcp`.*
 
-### Step 2: Verify Backend Readiness
-Run the comprehensive runtime diagnostic suite:
+## Reviewed local workers
+
+Use a dedicated workspace and synthetic SQLite database. With an ordinary non-demo configuration, create an explicitly reviewed policy capability for the worker's provider, actions and namespaced resource. Then register:
+
 ```powershell
-.\bin\aegis.exe doctor
+.\bin\aegis.exe mcp register --config $config filesystem filesystem 'D:\DedicatedWorkspace' cap-filesystem
+.\bin\aegis.exe mcp register --config $config database sqlite 'D:\DedicatedWorkspace\synthetic.db' cap-database
 ```
-Ensure all checks report `PASS` or `READY`:
-- Host Platform: Windows amd64
-- Policy Verification: Secure default-deny policy loaded
-- SQLite Telemetry Store: Schema active and hash-chain intact
-- DPAPI Vault: Key storage ready
-- Windows Job Objects: Process supervision active
 
-### Step 3: Register Approved Downstream Workers
-Register representative managed workers using the registry:
+These paths must already represent the intended dedicated resources. Registration alone does not grant authorization. Restart validates the persisted schema fingerprint, workspace and capability before activation. Inspect actual inventory using:
+
 ```powershell
-# Register read-only SQLite database worker
-.\bin\aegis.exe mcp register --name database --transport local --capability cap-db
-
-# Register workspace-confined filesystem worker
-.\bin\aegis.exe mcp register --name filesystem --transport local --capability cap-fs --workspace "D:\AegisMCP\demo-workspace"
+.\bin\aegis.exe mcp list --config $config
 ```
 
-### Step 4: Generate Client Configuration
-Generate the exact JSON configuration snippet for Antigravity or Gemini CLI:
-```powershell
-.\bin\aegis.exe mcp config
-```
-This produces:
-```json
-{
-  "mcpServers": {
-    "aegismcp": {
-      "command": "D:\\AegisMCP\\bin\\aegis.exe",
-      "args": ["serve", "--transport", "stdio"],
-      "env": {}
-    }
-  }
-}
-```
+Filesystem and SQLite responses are classified Restricted. They are not automatically declassified for external publication. Arbitrary executables and broad filesystem/network grants are not enabled to make onboarding succeed.
 
-### Step 5: Connect MCP Client in Antigravity
-Open Antigravity IDE configuration or settings (`~/.gemini/antigravity/settings.json` or project MCP config) and add the `aegismcp` entry from Step 4.
-
-### Step 6: Discover Managed Tools
-When Antigravity initializes, AegisMCP exposes:
-- **Built-in Security Tools:**
-  - `aegis_security_status` — Inspect active context taint and policy version.
-  - `aegis_list_capabilities` — View active capabilities permitted for this session.
-  - `aegis_explain_block` — Query causal explanations for blocked actions.
-  - `aegis_audit_query` — Query personal audit log events.
-- **Managed Provenance Tools:**
-  - `aegis_read_document` — Read documents into provenance-tracked opaque handles (`data_*`).
-  - `aegis_transform_document` — Perform authorized transformations (project, redact, concat).
-  - `aegis_publish_issue` — Publish content to external endpoints through the credential broker.
-- **Namespaced Downstream Worker Tools:**
-  - `database__query` — Run strictly read-only SQL queries.
-  - `filesystem__read_file` — Read files strictly within the authorized workspace root.
-  - `filesystem__list_directory` — List files within the authorized workspace root.
-
-### Step 7: Execute a Normal Development Operation
-In the Antigravity chat prompt, instruct the assistant:
-> "Query the database worker to find the top 5 records."
-
-The assistant invokes `database__query`:
-1. AegisMCP verifies capability `cap-db`.
-2. Inspects arguments via DLP scanner.
-3. Forwards to the read-only SQLite worker.
-4. Wraps results in an opaque provenance handle.
-5. Records the causal trace in SQLite.
-
-### Step 8: Inspect Real-Time Decision in Command Center
-Open the Security Command Center in your browser at:
-`http://127.0.0.1:8787`
-Authenticate with the loopback token displayed in terminal or stored in `.aegismcp/mgmt.token`.
-- **Live Operation Inspector:** Inspect the completed `database__query` event.
-- **Causal Graph:** View the node connections (`Agent` $\to$ `Context` $\to$ `Tool` $\to$ `Decision`).
-
----
-
-## 3. Explicit Protection Boundaries & Non-Claims
-
-> [!IMPORTANT]
-> **What AegisMCP 6.0 Mediates:**
-> All tool calls, provider invocations, and MCP RPC frames routed through the AegisMCP gateway stdio transport.
-
-> [!WARNING]
-> **What AegisMCP Broker Mode Does NOT Mediate:**
-> 1. Raw shell commands run by the user or agent in unrelated terminal tabs outside the MCP stdio pipe.
-> 2. Direct network connections opened by unisolated third-party binaries that bypass HTTP proxy environment variables (requires Administrator WFP in Enforce mode).
-> 3. Same-user process memory inspection on Windows desktop sessions (standard OS user-mode limitation).
-
----
-
-## 4. Verification Checklist
-
-To verify your Antigravity integration independently:
-```powershell
-# Run the full automated end-to-end integration test
-go test -v -run TestDaemonEndToEnd ./cmd/aegis
-```
-If Antigravity IDE UI automation is not available in the current terminal, manual verification through Steps 1–8 confirms full system operability.
+GitHub's typed tool supports repository metadata, issues, pull requests, README inspection and issue creation at the fixed GitHub origin. Automated verification uses controlled local TLS and nonfunctional credentials, not a live account. Real credential provisioning uses redirected stdin with the daemon stopped, followed by an exact authenticated human authority grant. See [the engineering report](V7_ENGINEERING_REPORT.md).

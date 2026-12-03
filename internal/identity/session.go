@@ -43,7 +43,7 @@ func CurrentProcessIdentity() ProcessIdentity {
 		PPID:           os.Getppid(),
 		ExecutablePath: exePath,
 		ExecutableHash: exeHash,
-		IntegrityLevel: "Medium",
+		IntegrityLevel: "unverified",
 	}
 }
 
@@ -114,7 +114,8 @@ func (sm *SessionManager) CreateSession(ident RuntimeIdentity, principalID, prin
 	now := time.Now().UTC()
 
 	ac := &AuthorizationContext{
-		ID: sessionID,
+		ID:          sessionID,
+		WorkspaceID: ident.WorkspaceID,
 		Principal: &Principal{
 			ID:   principalID,
 			Name: principalName,

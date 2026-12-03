@@ -3,14 +3,17 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/identity"
+	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
 	"github.com/intern_ali/aegismcp/internal/scanner"
+	"github.com/intern_ali/aegismcp/internal/telemetry"
 )
 
 func TestEnvelopeLifecycleTransitions(t *testing.T) {
@@ -103,9 +106,22 @@ func TestReferenceMonitorExecution(t *testing.T) {
 	appr := approval.NewEngine(5 * time.Minute)
 	prov := provenance.NewStore(100)
 
-	rm := NewReferenceMonitor(nil, nil, prov, dlp, appr, nil, nil)
-
-	ctx := context.Background()
+	pol, err := policy.NewEngine(&policy.PolicyFile{Version: 1, Default: "deny", Capabilities: []policy.Capability{
+		{ID: "cap-read", Principal: "developer", Provider: "local", Actions: []string{"doc.read"}, Resources: []string{"demo/*"}},
+		{ID: "cap-write", Principal: "developer", Provider: "local", Actions: []string{"doc.write", "doc.publish"}, Resources: []string{"demo/*", "external-sink"}},
+		{ID: "cap-deploy", Principal: "developer", Provider: "github", Actions: []string{"issue.create"}, Resources: []string{"demo/*"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	audit, err := telemetry.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { audit.Close() })
+	rm := NewReferenceMonitor(nil, pol, prov, dlp, appr, nil, audit)
+	auth := &identity.AuthorizationContext{ID: "ctx-1", WorkspaceID: "workspace-1", Principal: &identity.Principal{ID: "developer"}, ExpiresAt: time.Now().Add(time.Hour)}
+	ctx := identity.WithAuthContext(context.Background(), auth)
 
 	// 1. Happy Path: Read operation
 	env := NewEnvelope(
@@ -142,7 +158,7 @@ func TestReferenceMonitorExecution(t *testing.T) {
 		"developer", "agent-1", "", "workspace-1", "ctx-1",
 		identity.ClassPublic,
 		"write_doc", "local", "doc.write", "demo/file.txt", "POST",
-		json.RawMessage(`{"content":"` + "ghp_" + `abcdefghijklmnopqrstuvwxyz1234567890"}`),
+		json.RawMessage(`{"content":"`+"ghp_"+`abcdefghijklmnopqrstuvwxyz1234567890"}`),
 		time.Now().Add(10*time.Second),
 	)
 
@@ -207,6 +223,7 @@ func TestReferenceMonitorExecution(t *testing.T) {
 		time.Now().Add(10*time.Second),
 	)
 	envAppr.SetApprovalReference(challenge.ID)
+	envAppr.CredentialAlias = "github-token"
 
 	// Pending approval must be rejected until human approves it
 	_, err = rm.Execute(ctx, envAppr, func(ctx context.Context, e *SecurityEnvelope) (map[string]interface{}, error) {
@@ -232,6 +249,7 @@ func TestReferenceMonitorExecution(t *testing.T) {
 		time.Now().Add(10*time.Second),
 	)
 	envAppr2.SetApprovalReference(challenge.ID)
+	envAppr2.CredentialAlias = "github-token"
 
 	apprExecuted := false
 	_, err = rm.Execute(ctx, envAppr2, func(ctx context.Context, e *SecurityEnvelope) (map[string]interface{}, error) {
@@ -255,6 +273,7 @@ func TestReferenceMonitorExecution(t *testing.T) {
 		time.Now().Add(10*time.Second),
 	)
 	envReplay.SetApprovalReference(challenge.ID)
+	envReplay.CredentialAlias = "github-token"
 
 	_, err = rm.Execute(ctx, envReplay, func(ctx context.Context, e *SecurityEnvelope) (map[string]interface{}, error) {
 		t.Fatalf("execFunc should not be called on replayed approval")

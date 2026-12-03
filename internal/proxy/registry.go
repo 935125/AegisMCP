@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
@@ -40,20 +42,21 @@ type ServerRegistration struct {
 	WorkspaceID           string            `json:"workspace_id"`
 	Capability            string            `json:"capability"`
 	CredentialRequirement string            `json:"credential_requirement,omitempty"`
-	IsolationRequirement string            `json:"isolation_requirement"` // "cooperative", "isolated", "sandboxed"
+	IsolationRequirement  string            `json:"isolation_requirement"` // "cooperative", "isolated", "sandboxed"
 	ResourceLimits        ResourceLimits    `json:"resource_limits"`
 	RegisteredAt          string            `json:"registered_at"`
 }
 
 // ComputeManifestFingerprint computes a deterministic SHA-256 fingerprint for a list of tools.
 func ComputeManifestFingerprint(tools []MCPToolSchema) string {
-	hasher := sha256.New()
-	for _, t := range tools {
-		hasher.Write([]byte(t.Name))
-		hasher.Write([]byte(t.Description))
-		hasher.Write(t.InputSchema)
+	copy := append([]MCPToolSchema(nil), tools...)
+	sort.Slice(copy, func(i, j int) bool { return copy[i].Name < copy[j].Name })
+	encoded, err := json.Marshal(copy)
+	if err != nil {
+		return ""
 	}
-	return hex.EncodeToString(hasher.Sum(nil))
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
 }
 
 // ServerRegistry manages approved MCP server registrations with optional JSON persistence.
@@ -102,10 +105,23 @@ func (r *ServerRegistry) Register(server ServerRegistration) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.servers[server.Name] = server
+	if len(r.servers) >= 128 {
+		if _, exists := r.servers[server.Name]; !exists {
+			return fmt.Errorf("registry: capacity exceeded")
+		}
+	}
+	previous, existed := r.servers[server.Name]
+	r.servers[server.Name] = cloneRegistration(server)
 
 	if r.filePath != "" {
-		return r.saveLocked()
+		if err := r.saveLocked(); err != nil {
+			if existed {
+				r.servers[server.Name] = previous
+			} else {
+				delete(r.servers, server.Name)
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -115,7 +131,7 @@ func (r *ServerRegistry) Get(name string) (ServerRegistration, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	s, ok := r.servers[name]
-	return s, ok
+	return cloneRegistration(s), ok
 }
 
 // List returns all registered servers.
@@ -124,7 +140,7 @@ func (r *ServerRegistry) List() []ServerRegistration {
 	defer r.mu.RUnlock()
 	list := make([]ServerRegistration, 0, len(r.servers))
 	for _, s := range r.servers {
-		list = append(list, s)
+		list = append(list, cloneRegistration(s))
 	}
 	return list
 }
@@ -133,23 +149,46 @@ func (r *ServerRegistry) List() []ServerRegistration {
 func (r *ServerRegistry) Remove(name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	previous, existed := r.servers[name]
 	delete(r.servers, name)
 	if r.filePath != "" {
-		return r.saveLocked()
+		if err := r.saveLocked(); err != nil {
+			if existed {
+				r.servers[name] = previous
+			}
+			return err
+		}
 	}
 	return nil
 }
 
 func (r *ServerRegistry) load() error {
-	data, err := os.ReadFile(r.filePath)
+	file, err := os.Open(r.filePath)
 	if err != nil {
 		return err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > 1<<20 {
+		return fmt.Errorf("registry: input exceeds limit")
 	}
 	var list []ServerRegistration
 	if err := json.Unmarshal(data, &list); err != nil {
 		return err
 	}
+	if len(list) > 128 {
+		return fmt.Errorf("registry: capacity exceeded")
+	}
 	for _, s := range list {
+		if !validName.MatchString(s.Name) {
+			return fmt.Errorf("registry: invalid name")
+		}
+		if _, exists := r.servers[s.Name]; exists {
+			return fmt.Errorf("registry: duplicate registration")
+		}
 		r.servers[s.Name] = s
 	}
 	return nil
@@ -168,5 +207,27 @@ func (r *ServerRegistry) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(r.filePath, data, 0600)
+	tmp := r.filePath + ".tmp"
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp, r.filePath)
+}
+
+func cloneRegistration(s ServerRegistration) ServerRegistration {
+	raw, _ := json.Marshal(s)
+	var copy ServerRegistration
+	_ = json.Unmarshal(raw, &copy)
+	return copy
 }

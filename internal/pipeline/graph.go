@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -35,6 +38,7 @@ const (
 
 // GraphNode is a single vertex in the security graph.
 type GraphNode struct {
+	WorkspaceID    string                  `json:"workspace_id"`
 	ID             string                  `json:"id"`
 	Type           NodeType                `json:"type"`
 	Label          string                  `json:"label"`
@@ -54,6 +58,7 @@ type GraphEdge struct {
 
 // IncidentTrace reconstructs the causal chain of an enforcement event or blocked transfer.
 type IncidentTrace struct {
+	WorkspaceID          string                  `json:"workspace_id"`
 	OperationID          string                  `json:"operation_id"`
 	OriginalDataSource   string                  `json:"original_data_source"`
 	Classification       identity.Classification `json:"classification"`
@@ -149,13 +154,22 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 			var id, nodeType, label, classStr, tsStr string
 			var metaJSON sql.NullString
 			if err := nodeRows.Scan(&id, &nodeType, &label, &classStr, &tsStr, &metaJSON); err == nil {
-				ts, _ := time.Parse(time.RFC3339, tsStr)
+				ts, err := time.Parse(time.RFC3339, tsStr)
+				if err != nil {
+					return fmt.Errorf("security graph: invalid node timestamp")
+				}
 				var meta map[string]interface{}
 				if metaJSON.Valid && metaJSON.String != "" {
-					_ = json.Unmarshal([]byte(metaJSON.String), &meta)
+					if json.Unmarshal([]byte(metaJSON.String), &meta) != nil {
+						return fmt.Errorf("security graph: invalid node metadata")
+					}
 				}
-				c, _ := identity.ParseClassification(classStr)
+				c, err := parseStoredClassification(classStr)
+				if err != nil {
+					return fmt.Errorf("security graph: invalid node classification")
+				}
 				g.nodes[id] = GraphNode{
+					WorkspaceID:    workspaceFromMetadata(meta),
 					ID:             id,
 					Type:           NodeType(nodeType),
 					Label:          label,
@@ -163,8 +177,15 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 					Timestamp:      ts,
 					Metadata:       meta,
 				}
+			} else {
+				return fmt.Errorf("security graph: invalid node record: %w", err)
 			}
 		}
+		if err := nodeRows.Err(); err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("security graph: node recovery failed: %w", err)
 	}
 
 	// Load existing edges into memory
@@ -182,8 +203,15 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 					Type:        EdgeType(edgeType),
 					OperationID: opID.String,
 				})
+			} else {
+				return fmt.Errorf("security graph: invalid edge record: %w", err)
 			}
 		}
+		if err := edgeRows.Err(); err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("security graph: edge recovery failed: %w", err)
 	}
 
 	// Load existing incidents into memory
@@ -198,13 +226,26 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 				var nodes []GraphNode
 				var edges []GraphEdge
 				if nodesJSON.Valid {
-					_ = json.Unmarshal([]byte(nodesJSON.String), &nodes)
+					if json.Unmarshal([]byte(nodesJSON.String), &nodes) != nil {
+						return fmt.Errorf("security graph: invalid incident nodes")
+					}
 				}
 				if edgesJSON.Valid {
-					_ = json.Unmarshal([]byte(edgesJSON.String), &edges)
+					if json.Unmarshal([]byte(edgesJSON.String), &edges) != nil {
+						return fmt.Errorf("security graph: invalid incident edges")
+					}
 				}
-				incClass, _ := identity.ParseClassification(classStr)
+				incClass, err := parseStoredClassification(classStr)
+				if err != nil {
+					return fmt.Errorf("security graph: invalid incident classification")
+				}
 				g.incidents[opID] = &IncidentTrace{
+					WorkspaceID: func() string {
+						if len(nodes) > 0 && nodes[0].WorkspaceID != "" {
+							return nodes[0].WorkspaceID
+						}
+						return "workspace-default"
+					}(),
 					OperationID:          opID,
 					OriginalDataSource:   origSrc,
 					Classification:       incClass,
@@ -217,34 +258,45 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 					Nodes:                nodes,
 					Edges:                edges,
 				}
+			} else {
+				return fmt.Errorf("security graph: invalid incident record: %w", err)
 			}
 		}
+		if err := incRows.Err(); err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("security graph: incident recovery failed: %w", err)
 	}
 
 	return nil
 }
 
 // RecordOperation records all causal nodes and edges for an authorized or denied operation envelope.
-func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, reason string, transmitted, credAccessed bool) {
+func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, reason string, transmitted, credAccessed bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	newNodes := make([]GraphNode, 0, 6)
 	newEdges := make([]GraphEdge, 0, 6)
+	if env.WorkspaceIdentity == "" {
+		return fmt.Errorf("security graph: trusted workspace required")
+	}
+	workspaceHash := sha256.Sum256([]byte(env.WorkspaceIdentity))
+	scope := hex.EncodeToString(workspaceHash[:])
 
 	// 1. Agent Node
-	agentNodeID := fmt.Sprintf("agent:%s", env.LogicalAgentIdentity)
+	agentNodeID := fmt.Sprintf("agent:%s:%s", scope, env.LogicalAgentIdentity)
 	agentNode := GraphNode{
 		ID:        agentNodeID,
 		Type:      NodeAgent,
 		Label:     fmt.Sprintf("Agent: %s", env.LogicalAgentIdentity),
 		Timestamp: env.CreatedAt,
 	}
-	g.nodes[agentNodeID] = agentNode
 	newNodes = append(newNodes, agentNode)
 
 	// 2. Context Node
-	ctxNodeID := fmt.Sprintf("ctx:%s", env.AuthorizationContextID)
+	ctxNodeID := fmt.Sprintf("ctx:%s:%s", scope, env.AuthorizationContextID)
 	ctxNode := GraphNode{
 		ID:             ctxNodeID,
 		Type:           NodeContext,
@@ -252,7 +304,6 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Classification: env.ContextClassification,
 		Timestamp:      env.CreatedAt,
 	}
-	g.nodes[ctxNodeID] = ctxNode
 	newNodes = append(newNodes, ctxNode)
 
 	e1 := GraphEdge{
@@ -262,7 +313,6 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Type:        EdgeCausal,
 		OperationID: env.OperationID,
 	}
-	g.edges = append(g.edges, e1)
 	newEdges = append(newEdges, e1)
 
 	// 3. Tool Operation Node
@@ -273,12 +323,16 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Label:     fmt.Sprintf("Tool: %s (%s)", env.ToolIdentity, env.Action),
 		Timestamp: env.CreatedAt,
 		Metadata: map[string]interface{}{
-			"action":   env.Action,
-			"resource": env.Resource,
-			"provider": env.Provider,
+			"action":                env.Action,
+			"resource":              env.Resource,
+			"provider":              env.Provider,
+			"tool":                  env.ToolIdentity,
+			"principal":             env.TrustedPrincipal,
+			"requested_destination": env.VerifiedDestination,
+			"argument_bytes":        len(env.CanonicalArgs),
+			"classification":        env.EffectiveClassification.String(),
 		},
 	}
-	g.nodes[toolNodeID] = toolNode
 	newNodes = append(newNodes, toolNode)
 
 	e2 := GraphEdge{
@@ -288,12 +342,11 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Type:        EdgeCausal,
 		OperationID: env.OperationID,
 	}
-	g.edges = append(g.edges, e2)
 	newEdges = append(newEdges, e2)
 
 	// 4. Data Object Nodes (if any consumed)
 	for _, handle := range env.DataObjectRefs {
-		objNodeID := fmt.Sprintf("obj:%s", handle)
+		objNodeID := fmt.Sprintf("obj:%s:%s", scope, handle)
 		objNode := GraphNode{
 			ID:             objNodeID,
 			Type:           NodeDataObject,
@@ -301,30 +354,27 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 			Classification: env.EffectiveClassification,
 			Timestamp:      env.CreatedAt,
 		}
-		g.nodes[objNodeID] = objNode
 		newNodes = append(newNodes, objNode)
 
 		eObj := GraphEdge{
 			From:        objNodeID,
 			To:          toolNodeID,
-			Relation:    "CONSUMED_BY",
+			Relation:    "REFERENCED_BY",
 			Type:        EdgeCausal,
 			OperationID: env.OperationID,
 		}
-		g.edges = append(g.edges, eObj)
 		newEdges = append(newEdges, eObj)
 	}
 
 	// 5. Destination Node (if applicable)
 	if env.VerifiedDestination != "" {
-		destNodeID := fmt.Sprintf("dest:%s", env.VerifiedDestination)
+		destNodeID := fmt.Sprintf("dest:%s:%s", scope, env.VerifiedDestination)
 		destNode := GraphNode{
 			ID:        destNodeID,
 			Type:      NodeDestination,
 			Label:     fmt.Sprintf("Destination: %s", env.VerifiedDestination),
 			Timestamp: env.CreatedAt,
 		}
-		g.nodes[destNodeID] = destNode
 		newNodes = append(newNodes, destNode)
 
 		eDest := GraphEdge{
@@ -334,7 +384,6 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 			Type:        EdgeCausal,
 			OperationID: env.OperationID,
 		}
-		g.edges = append(g.edges, eDest)
 		newEdges = append(newEdges, eDest)
 	}
 
@@ -347,12 +396,15 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Label:     fmt.Sprintf("Decision: %s", decisionCode),
 		Timestamp: time.Now().UTC(),
 		Metadata: map[string]interface{}{
-			"code":    decisionCode,
-			"reason":  reason,
-			"allowed": allowed,
+			"code":                        decisionCode,
+			"reason":                      reason,
+			"allowed":                     allowed,
+			"execution_state":             env.State,
+			"transmission_confirmed":      transmitted,
+			"credential_access_confirmed": credAccessed,
+			"processing_latency_ms":       time.Since(env.CreatedAt).Milliseconds(),
 		},
 	}
-	g.nodes[decisionNodeID] = decNode
 	newNodes = append(newNodes, decNode)
 
 	eDec := GraphEdge{
@@ -362,13 +414,13 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		Type:        EdgeCausal,
 		OperationID: env.OperationID,
 	}
-	g.edges = append(g.edges, eDec)
 	newEdges = append(newEdges, eDec)
 
 	// 7. Reconstruct incident if denied or failed
 	var inc *IncidentTrace
-	if env.State == StateDenied || env.State == StateFailed {
+	if env.State == StateDenied || env.State == StateFailed || env.State == StateIndeterminate {
 		inc = &IncidentTrace{
+			WorkspaceID:          env.WorkspaceIdentity,
 			OperationID:          env.OperationID,
 			OriginalDataSource:   env.Resource,
 			Classification:       env.EffectiveClassification,
@@ -384,32 +436,53 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 		if len(env.DataObjectRefs) > 0 {
 			inc.OriginalDataSource = env.DataObjectRefs[0]
 		}
-		g.incidents[env.OperationID] = inc
 	}
 
 	// 8. Persist to SQLite if database is attached
+	for i := range newNodes {
+		newNodes[i].WorkspaceID = env.WorkspaceIdentity
+		if newNodes[i].Metadata == nil {
+			newNodes[i].Metadata = make(map[string]interface{})
+		}
+		newNodes[i].Metadata["workspace_id"] = env.WorkspaceIdentity
+	}
 	if g.db != nil {
-		go func(nodes []GraphNode, edges []GraphEdge, incident *IncidentTrace) {
+		if err := func(nodes []GraphNode, edges []GraphEdge, incident *IncidentTrace) error {
 			tx, err := g.db.Begin()
 			if err != nil {
-				return
+				return err
 			}
 			defer tx.Rollback()
 
 			for _, n := range nodes {
-				metaBytes, _ := json.Marshal(n.Metadata)
-				_, _ = tx.Exec(`INSERT OR REPLACE INTO causal_graph_nodes (id, type, label, classification, timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)`,
-					n.ID, string(n.Type), n.Label, string(n.Classification), n.Timestamp.Format(time.RFC3339), string(metaBytes))
+				metaBytes, err := json.Marshal(n.Metadata)
+				if err != nil {
+					return err
+				}
+				_, err = tx.Exec(`INSERT OR REPLACE INTO causal_graph_nodes (id, type, label, classification, timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)`,
+					n.ID, string(n.Type), n.Label, n.Classification.String(), n.Timestamp.Format(time.RFC3339), string(metaBytes))
+				if err != nil {
+					return err
+				}
 			}
 
 			for _, e := range edges {
-				_, _ = tx.Exec(`INSERT INTO causal_graph_edges (from_node, to_node, relation, edge_type, operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+				_, err := tx.Exec(`INSERT INTO causal_graph_edges (from_node, to_node, relation, edge_type, operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 					e.From, e.To, e.Relation, string(e.Type), e.OperationID, time.Now().UTC().Format(time.RFC3339))
+				if err != nil {
+					return err
+				}
 			}
 
 			if incident != nil {
-				nodesBytes, _ := json.Marshal(incident.Nodes)
-				edgesBytes, _ := json.Marshal(incident.Edges)
+				nodesBytes, err := json.Marshal(incident.Nodes)
+				if err != nil {
+					return err
+				}
+				edgesBytes, err := json.Marshal(incident.Edges)
+				if err != nil {
+					return err
+				}
 				credInt := 0
 				if incident.CredentialAccessed {
 					credInt = 1
@@ -418,31 +491,93 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 				if incident.RequestTransmitted {
 					transInt = 1
 				}
-				_, _ = tx.Exec(`INSERT OR REPLACE INTO causal_incidents (operation_id, original_data_source, classification, requested_destination, destination_clearance, violated_policy, credential_accessed, request_transmitted, explanation, nodes_json, edges_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					incident.OperationID, incident.OriginalDataSource, string(incident.Classification), incident.RequestedDestination, incident.DestinationClearance, incident.ViolatedPolicy, credInt, transInt, incident.Explanation, string(nodesBytes), string(edgesBytes), time.Now().UTC().Format(time.RFC3339))
+				_, err = tx.Exec(`INSERT OR REPLACE INTO causal_incidents (operation_id, original_data_source, classification, requested_destination, destination_clearance, violated_policy, credential_accessed, request_transmitted, explanation, nodes_json, edges_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					incident.OperationID, incident.OriginalDataSource, incident.Classification.String(), incident.RequestedDestination, incident.DestinationClearance, incident.ViolatedPolicy, credInt, transInt, incident.Explanation, string(nodesBytes), string(edgesBytes), time.Now().UTC().Format(time.RFC3339))
+				if err != nil {
+					return err
+				}
 			}
 
-			_ = tx.Commit()
-		}(newNodes, newEdges, inc)
+			if _, err := tx.Exec(`DELETE FROM causal_graph_nodes WHERE id NOT IN (SELECT id FROM causal_graph_nodes ORDER BY timestamp DESC,id LIMIT ?)`, g.maxNodes); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM causal_graph_edges WHERE from_node NOT IN(SELECT id FROM causal_graph_nodes) OR to_node NOT IN(SELECT id FROM causal_graph_nodes)`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM causal_graph_edges WHERE id NOT IN(SELECT id FROM causal_graph_edges ORDER BY id DESC LIMIT ?)`, g.maxNodes*2); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`DELETE FROM causal_incidents WHERE operation_id NOT IN(SELECT operation_id FROM causal_incidents ORDER BY created_at DESC,operation_id LIMIT 500)`); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}(newNodes, newEdges, inc); err != nil {
+			return fmt.Errorf("security graph: durable write failed: %w", err)
+		}
 	}
+	for _, node := range newNodes {
+		g.nodes[node.ID] = node
+	}
+	g.edges = append(g.edges, newEdges...)
+	if inc != nil {
+		g.incidents[env.OperationID] = inc
+	}
+	g.pruneLocked()
+	return nil
 }
 
 // Query returns nodes and edges bounded by limit.
 func (g *SecurityGraph) Query(limit int) ([]GraphNode, []GraphEdge) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	return g.queryLocked("", limit)
+}
 
-	var nodes []GraphNode
+func (g *SecurityGraph) QueryWorkspace(workspace string, limit int) ([]GraphNode, []GraphEdge) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if workspace == "" {
+		return []GraphNode{}, []GraphEdge{}
+	}
+	return g.queryLocked(workspace, limit)
+}
+
+func (g *SecurityGraph) queryLocked(workspace string, limit int) ([]GraphNode, []GraphEdge) {
+
+	if limit <= 0 || limit > g.maxNodes {
+		limit = g.maxNodes
+	}
+	nodes := make([]GraphNode, 0)
 	for _, n := range g.nodes {
-		nodes = append(nodes, n)
-		if limit > 0 && len(nodes) >= limit {
-			break
+		if workspace != "" && n.WorkspaceID != workspace {
+			continue
 		}
+		nodes = append(nodes, n)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Timestamp.Equal(nodes[j].Timestamp) {
+			return nodes[i].ID < nodes[j].ID
+		}
+		return nodes[i].Timestamp.After(nodes[j].Timestamp)
+	})
+	if len(nodes) > limit {
+		nodes = nodes[:limit]
+	}
+	selected := make(map[string]bool, len(nodes))
+	for i := range nodes {
+		selected[nodes[i].ID] = true
+		// Deep-copy metadata so management callers cannot mutate retained evidence.
+		raw, _ := json.Marshal(nodes[i].Metadata)
+		nodes[i].Metadata = nil
+		_ = json.Unmarshal(raw, &nodes[i].Metadata)
 	}
 
-	var edges []GraphEdge
+	edges := make([]GraphEdge, 0)
 	count := 0
 	for _, e := range g.edges {
+		if !selected[e.From] || !selected[e.To] {
+			continue
+		}
 		edges = append(edges, e)
 		count++
 		if limit > 0 && count >= limit {
@@ -452,10 +587,79 @@ func (g *SecurityGraph) Query(limit int) ([]GraphNode, []GraphEdge) {
 	return nodes, edges
 }
 
+func workspaceFromMetadata(metadata map[string]interface{}) string {
+	if value, ok := metadata["workspace_id"].(string); ok && value != "" {
+		return value
+	}
+	return "workspace-default"
+}
+
+func (g *SecurityGraph) pruneLocked() {
+	if len(g.nodes) > g.maxNodes {
+		all := make([]GraphNode, 0, len(g.nodes))
+		for _, node := range g.nodes {
+			all = append(all, node)
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].Timestamp.Equal(all[j].Timestamp) {
+				return all[i].ID < all[j].ID
+			}
+			return all[i].Timestamp.After(all[j].Timestamp)
+		})
+		for _, node := range all[g.maxNodes:] {
+			delete(g.nodes, node.ID)
+		}
+	}
+	edges := make([]GraphEdge, 0, len(g.edges))
+	for _, edge := range g.edges {
+		if _, ok := g.nodes[edge.From]; !ok {
+			continue
+		}
+		if _, ok := g.nodes[edge.To]; !ok {
+			continue
+		}
+		edges = append(edges, edge)
+	}
+	if len(edges) > g.maxNodes*2 {
+		edges = edges[len(edges)-g.maxNodes*2:]
+	}
+	g.edges = edges
+	if len(g.incidents) > 500 {
+		ids := make([]string, 0, len(g.incidents))
+		for id := range g.incidents {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+		for _, id := range ids[500:] {
+			delete(g.incidents, id)
+		}
+	}
+}
+
 // GetIncident returns the causal incident trace for a specific operation ID.
 func (g *SecurityGraph) GetIncident(opID string) (*IncidentTrace, bool) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	inc, ok := g.incidents[opID]
-	return inc, ok
+	if !ok {
+		return nil, false
+	}
+	raw, err := json.Marshal(inc)
+	if err != nil {
+		return nil, false
+	}
+	var copy IncidentTrace
+	if json.Unmarshal(raw, &copy) != nil {
+		return nil, false
+	}
+	return &copy, true
+}
+
+// Early V6 stored uint8 labels as single Unicode code points. Decode those
+// explicitly rather than silently reporting every recovered node as Secret.
+func parseStoredClassification(value string) (identity.Classification, error) {
+	if len(value) == 1 && value[0] <= byte(identity.ClassSecret) {
+		return identity.Classification(value[0]), nil
+	}
+	return identity.ParseClassification(value)
 }

@@ -11,6 +11,8 @@ import { WorkerManagement } from './pages/WorkerManagement';
 import { PolicyReplay } from './pages/PolicyReplay';
 import { SecurityResearch } from './pages/SecurityResearch';
 import { Settings } from './pages/Settings';
+import { NetworkInspector } from './pages/NetworkInspector';
+import { SecurityCoverage } from './pages/SecurityCoverage';
 import { api } from './services/api';
 import { SecurityStatus, SecurityEvent, ApprovalChallenge } from './types';
 
@@ -34,15 +36,17 @@ export const App: React.FC = () => {
     try {
       const ev = await api.getEvents();
       setEvents(ev.events || []);
-    } catch {
-      // connecting
+    } catch (err) {
+      setEvents([]);
+      setConnectionError(err instanceof Error ? err.message : 'Audit events unavailable');
     }
 
     try {
       const ap = await api.getApprovals();
       setApprovals(ap.approvals || []);
-    } catch {
-      // connecting
+    } catch (err) {
+      setApprovals([]);
+      setConnectionError(err instanceof Error ? err.message : 'Approvals unavailable');
     }
   };
 
@@ -60,6 +64,7 @@ export const App: React.FC = () => {
         currentPage={currentPage}
         onSelectPage={setCurrentPage}
         pendingApprovalsCount={pendingApprovalsCount}
+        version={status?.version}
       />
 
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -78,6 +83,8 @@ export const App: React.FC = () => {
             />
           )}
           {currentPage === 'events' && <LiveEvents events={events} />}
+          {currentPage === 'network' && <NetworkInspector />}
+          {currentPage === 'coverage' && <SecurityCoverage status={status} />}
           {currentPage === 'flow' && <FlowGraph />}
           {currentPage === 'policies' && <PolicyManager />}
           {currentPage === 'approvals' && (

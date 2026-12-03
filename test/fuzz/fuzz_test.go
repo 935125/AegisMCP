@@ -1,6 +1,7 @@
 package fuzz_test
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -22,8 +23,10 @@ func FuzzPolicyParse(f *testing.F) {
 
 func FuzzScannerInspection(f *testing.F) {
 	f.Add("normal benign text")
-	f.Add("ghp_123456789012345678901234567890123456")
-	f.Add("Z2hwXzEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Ng==")
+	// Synthetic sequence fixture, never a functional account credential.
+	mockToken := "ghp_" + strings.Repeat("1234567890", 3) + "123456"
+	f.Add(mockToken)
+	f.Add(base64.StdEncoding.EncodeToString([]byte(mockToken)))
 	f.Add("{\"token\":\"AKIAIOSFODNN7EXAMPLE\"}")
 	f.Add(strings.Repeat("%20", 100))
 

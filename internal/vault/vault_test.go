@@ -126,6 +126,32 @@ func TestTrustedStartupAndRotationEnrollDLPWithoutExecutionRetrieval(t *testing.
 	}
 }
 
+func TestVersionedResolutionRejectsRotationAndAliasReuse(t *testing.T) {
+	v := vault.NewMemoryVault()
+	if err := v.Set("fixture", "github", "issue.create", fixtureSecret); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := v.GetMetadata("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Remove("fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.ResolveAuthorizedVersion("fixture", "github", "issue.create", meta.Version); err == nil {
+		t.Fatal("removed credential resolved")
+	}
+	if err := v.Set("fixture", "github", "issue.create", "MOCK_RECREATED_VAULT_FIXTURE_NOT_REAL"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.ResolveAuthorizedVersion("fixture", "github", "issue.create", meta.Version); err == nil {
+		t.Fatal("old authority authorized recreated alias")
+	}
+	if v.ResolutionCount() != 0 {
+		t.Fatal("invalid version retrieved a credential")
+	}
+}
+
 func TestCanarySecretTracingAndLeakAudit(t *testing.T) {
 	v := vault.NewMemoryVault()
 	registry := &scanner.Registry{}

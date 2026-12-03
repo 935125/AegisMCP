@@ -37,7 +37,7 @@ export const Overview: React.FC<OverviewProps> = ({
 
         <div className="bg-navy-900 border border-charcoal-700 p-4 rounded">
           <div className="flex items-center justify-between text-slate-400 text-xs">
-            <span>Allowed Operations</span>
+            <span>Allowed Decisions</span>
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
           </div>
           <div className="text-2xl font-mono font-bold mt-2 text-emerald-400">
@@ -74,12 +74,12 @@ export const Overview: React.FC<OverviewProps> = ({
       <div className="bg-charcoal-900 border border-charcoal-700 p-4 rounded flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="text-sm font-bold text-slate-100 flex items-center gap-2">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            <span className={`w-2 h-2 rounded-full ${status ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
             {status ? 'AegisMCP Runtime Connected' : 'AegisMCP Runtime Unavailable'}
           </div>
           <div className="text-xs text-slate-400">
             Policy Version: <span className="font-mono text-blue-300">{status ? `v${status.policy_version}` : 'Unavailable'}</span> |
-            Live Provenance Objects: <span className="font-mono text-cyan-300">{status?.objects || 0}</span> |
+            Live Provenance Objects: <span className="font-mono text-cyan-300">{status?.objects ?? 'Unavailable'}</span> |
             Credential Storage: <span className="font-mono text-emerald-300">{status?.vault_storage || 'Unavailable'}</span>
           </div>
         </div>

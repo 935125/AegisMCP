@@ -51,6 +51,7 @@ func ComputeSchemaHash(tool MCPToolSchema) string {
 
 // DownstreamWorker represents a registered downstream MCP worker server.
 type DownstreamWorker struct {
+	WorkspaceID     string
 	Name            string                   `json:"name"`
 	ApprovedSchemas map[string]MCPToolSchema `json:"approved_schemas"` // toolName -> schema
 	SchemaHashes    map[string]string        `json:"schema_hashes"`    // toolName -> sha256 hash
@@ -241,6 +242,14 @@ func (m *Manager) Forward(
 
 	if !ok {
 		return nil, fmt.Errorf("proxy: unknown worker %q", workerName)
+	}
+	if worker.WorkspaceID != "" && worker.WorkspaceID != authCtx.WorkspaceID {
+		return nil, fmt.Errorf("proxy: workspace mismatch")
+	}
+	if classifier, ok := worker.Executor.(interface {
+		ResponseClassification() identity.Classification
+	}); ok {
+		classification = identity.Join(classification, classifier.ResponseClassification())
 	}
 
 	// Verify allowlist.

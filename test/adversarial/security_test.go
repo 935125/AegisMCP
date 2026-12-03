@@ -109,8 +109,8 @@ func TestExpiredApprovalRejected(t *testing.T) {
 
 func TestUnauthorizedToolCallDefaultDeny(t *testing.T) {
 	pf := &policy.PolicyFile{
-		Version:  1,
-		Default:  "deny",
+		Version: 1,
+		Default: "deny",
 		Capabilities: []policy.Capability{
 			{ID: "read-only", Principal: "developer", Provider: "mockapi",
 				Actions: []string{"document.read"}, Resources: []string{"public/*"}},

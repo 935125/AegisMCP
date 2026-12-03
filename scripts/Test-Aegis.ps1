@@ -14,7 +14,7 @@ if (-not $GoPath) {
 }
 Push-Location $repoRoot
 try {
-    $arguments = @('test','-count=1','-timeout','180s')
+    $arguments = @('test','-p','1','-count=1','-timeout','180s')
     if ($Verbose) { $arguments += '-v' }
     if ($Race) {
         $cgo = & $GoPath env CGO_ENABLED

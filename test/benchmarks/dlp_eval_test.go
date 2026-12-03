@@ -122,7 +122,7 @@ func NewAegisMCP4Detector(reg *scanner.Registry) *AegisMCP4Detector {
 	return &AegisMCP4Detector{scanner: scanner.NewScanner(scanner.DefaultConfig(), reg)}
 }
 
-func (d *AegisMCP4Detector) Name() string { return "Baseline AegisMCP 4.0" }
+func (d *AegisMCP4Detector) Name() string { return "Current default scanner" }
 func (d *AegisMCP4Detector) Detect(payload string) bool {
 	return d.scanner.Scan(payload).Blocked
 }
@@ -138,7 +138,7 @@ func NewAegisMCP5Detector(reg *scanner.Registry) *AegisMCP5Detector {
 	return &AegisMCP5Detector{scanner: scanner.NewScanner(cfg, reg)}
 }
 
-func (d *AegisMCP5Detector) Name() string { return "Refined AegisMCP 5.0 (Context-Aware)" }
+func (d *AegisMCP5Detector) Name() string { return "Current scanner (decode depth 3)" }
 func (d *AegisMCP5Detector) Detect(payload string) bool {
 	return d.scanner.Scan(payload).Blocked
 }
@@ -281,11 +281,11 @@ func TestScientificDLPEvaluationSuite(t *testing.T) {
 	t.Logf("=========================================================================================")
 	t.Logf("              AEGISMCP 5.0 SCIENTIFIC DLP QUANTITATIVE BENCHMARK REPORT                 ")
 	t.Logf("=========================================================================================")
-	t.Logf("Total Stratified Samples: %d (Dev: %d, Val: %d, Frozen Held-Out: %d)",
+	t.Logf("Total Synthetic Samples: %d (Dev: %d, Val: %d, Test partition: %d; templates shared across partitions)",
 		len(dev)+len(val)+len(heldout), len(dev), len(val), len(heldout))
 
 	// 3. Evaluate each detector across the frozen Held-Out Test Set (N=500)
-	t.Logf("\n--- FROZEN HELD-OUT TEST SET (N=500: 250 Sensitive, 250 Benign) ---")
+	t.Logf("\n--- SYNTHETIC TEST PARTITION (N=500: 250 Sensitive, 250 Benign; independent held-out validation UNVERIFIED) ---")
 	t.Logf("%-35s | %5s | %5s | %5s | %5s | %7s | %7s | %7s | %7s",
 		"Detector Variant", "TP", "FP", "TN", "FN", "Prec", "Recall", "Spec", "F1")
 	t.Logf("-----------------------------------------------------------------------------------------")
@@ -298,7 +298,7 @@ func TestScientificDLPEvaluationSuite(t *testing.T) {
 			m.DetectorName, m.TP, m.FP, m.TN, m.FN, m.Precision*100, m.Recall*100, m.Specificity*100, m.F1*100)
 	}
 
-	t.Logf("\n--- 95%% WILSON CONFIDENCE INTERVALS (HELD-OUT TEST SET) ---")
+	t.Logf("\n--- 95%% WILSON INTERVALS FOR PRECISION/RECALL; F1 BOUNDS ARE HEURISTIC, NOT A 95%% INTERVAL ---")
 	for _, m := range results {
 		t.Logf("%-35s: Prec=[%.1f%%, %.1f%%], Recall=[%.1f%%, %.1f%%], F1=[%.1f%%, %.1f%%]",
 			m.DetectorName,

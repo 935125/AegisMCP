@@ -1,6 +1,7 @@
 package provenance
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -166,8 +167,13 @@ func (s *Store) setDBLocked(db *sql.DB) error {
 		return fmt.Errorf("provenance: commit migration: %w", err)
 	}
 	s.objects, s.content, s.depth, s.db = objects, content, depth, db
-	for _, body := range content {
-		s.contentBytes += len(body)
+	for id, body := range content {
+		hash := objects[id].ContentHash
+		if _, exists := s.blobs[hash]; !exists {
+			s.blobs[hash] = body
+			s.contentBytes += len(body)
+		}
+		s.blobRefs[hash]++
 	}
 	return nil
 }
@@ -184,6 +190,7 @@ func (s *Store) load(tx *sql.Tx) (map[string]*Object, map[string][]byte, map[str
 	}
 	defer rows.Close()
 	totalBytes := 0
+	interned := make(map[string][]byte)
 	for rows.Next() {
 		if len(objects) >= s.maxSize {
 			return nil, nil, nil, fmt.Errorf("provenance: persisted store exceeds object limit")
@@ -218,11 +225,20 @@ func (s *Store) load(tx *sql.Tx) (map[string]*Object, map[string][]byte, map[str
 		if err != nil || hashContent(body) != o.ContentHash {
 			return nil, nil, nil, fmt.Errorf("provenance: persisted content or metadata integrity failed")
 		}
-		totalBytes += len(body)
+		if shared, exists := interned[o.ContentHash]; exists {
+			if !bytes.Equal(shared, body) {
+				return nil, nil, nil, fmt.Errorf("provenance: persisted content collision")
+			}
+			body = shared
+		} else {
+			body = append([]byte{}, body...)
+			interned[o.ContentHash] = body
+			totalBytes += len(body)
+		}
 		if totalBytes > maxTotalContentBytes {
 			return nil, nil, nil, fmt.Errorf("provenance: persisted content memory limit exceeded")
 		}
-		objects[o.ID], content[o.ID] = o, append([]byte{}, body...)
+		objects[o.ID], content[o.ID] = o, body
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, nil, err

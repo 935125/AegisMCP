@@ -109,6 +109,16 @@ func (e *StdioExecutor) request(ctx context.Context, method string, params inter
 	if e.closed {
 		return nil, fmt.Errorf("proxy: worker is closed")
 	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("proxy: worker request cancelled")
+	}
+	// Cancellation must interrupt a blocked pipe write as well as response
+	// waiting. A downstream process can stop reading stdin after discovery.
+	stopCancellation := context.AfterFunc(ctx, func() {
+		_ = e.cmd.Process.Kill()
+		_ = e.in.Close()
+	})
+	defer stopCancellation()
 	e.nextID++
 	data, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": e.nextID, "method": method, "params": params})
 	if err != nil {

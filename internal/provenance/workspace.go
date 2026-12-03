@@ -21,15 +21,15 @@ type WorkspaceBoundary struct {
 
 // DeclassificationRecord records auditable proof of authorized declassification.
 type DeclassificationRecord struct {
-	ID             string                  `json:"id"`
-	ParentHandle   string                  `json:"parent_handle"`
-	NewHandle      string                  `json:"new_handle"`
-	Principal      string                  `json:"principal"`
-	OriginalClass  identity.Classification `json:"original_class"`
-	TargetClass    identity.Classification `json:"target_class"`
-	Justification  string                  `json:"justification"`
-	Timestamp      time.Time               `json:"timestamp"`
-	PolicyVersion  int                     `json:"policy_version"`
+	ID            string                  `json:"id"`
+	ParentHandle  string                  `json:"parent_handle"`
+	NewHandle     string                  `json:"new_handle"`
+	Principal     string                  `json:"principal"`
+	OriginalClass identity.Classification `json:"original_class"`
+	TargetClass   identity.Classification `json:"target_class"`
+	Justification string                  `json:"justification"`
+	Timestamp     time.Time               `json:"timestamp"`
+	PolicyVersion int                     `json:"policy_version"`
 }
 
 // WorkspaceManager enforces workspace boundaries and cross-MCP information flow.
@@ -53,18 +53,20 @@ func (wm *WorkspaceManager) RegisterWorkspace(wb *WorkspaceBoundary) error {
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
 
-	if wb.ID == "" {
+	if wb == nil || strings.TrimSpace(wb.ID) == "" || len(wb.ID) > 256 || wb.MaxClassification > identity.ClassSecret {
 		return fmt.Errorf("provenance: workspace ID cannot be empty")
 	}
-	wm.workspaces[wb.ID] = wb
+	copy := *wb
+	copy.AllowedDestinations = append([]string(nil), wb.AllowedDestinations...)
+	wm.workspaces[wb.ID] = &copy
 	return nil
 }
 
 // EvaluateWorkspaceFlow ensures that data originating from sourceWorkspace can only flow
 // to targetWorkspace if cross-workspace sharing is explicitly enabled.
 func (wm *WorkspaceManager) EvaluateWorkspaceFlow(sourceWorkspace, targetWorkspace string) error {
-	if sourceWorkspace == "" || targetWorkspace == "" || sourceWorkspace == targetWorkspace {
-		return nil
+	if sourceWorkspace == "" || targetWorkspace == "" {
+		return fmt.Errorf("WORKSPACE_VIOLATION: explicit source and destination required")
 	}
 
 	wm.mu.RLock()
@@ -74,8 +76,15 @@ func (wm *WorkspaceManager) EvaluateWorkspaceFlow(sourceWorkspace, targetWorkspa
 	if !exists {
 		return fmt.Errorf("WORKSPACE_VIOLATION: unknown source workspace %q", sourceWorkspace)
 	}
+	target, exists := wm.workspaces[targetWorkspace]
+	if !exists {
+		return fmt.Errorf("WORKSPACE_VIOLATION: unknown destination workspace")
+	}
+	if sourceWorkspace == targetWorkspace {
+		return nil
+	}
 
-	if !src.AllowCrossWorkspace {
+	if !src.AllowCrossWorkspace || !target.AllowCrossWorkspace {
 		return fmt.Errorf("WORKSPACE_VIOLATION: workspace %q strictly forbids cross-workspace data transfer to %q", sourceWorkspace, targetWorkspace)
 	}
 	return nil
@@ -116,11 +125,8 @@ func (wm *WorkspaceManager) DownstreamWorkersForHandle(handle string) []string {
 
 // EvaluateDestinationClearance checks if destination host is cleared for the given classification.
 func (wm *WorkspaceManager) EvaluateDestinationClearance(workspaceID, destinationHost string, class identity.Classification) error {
-	if class == identity.ClassSecret {
+	if class >= identity.ClassSecret {
 		return fmt.Errorf("IFC_VIOLATION: ClassSecret credentials are strictly non-exportable to any external destination")
-	}
-	if class <= identity.ClassPublic {
-		return nil
 	}
 
 	wm.mu.RLock()
@@ -130,6 +136,9 @@ func (wm *WorkspaceManager) EvaluateDestinationClearance(workspaceID, destinatio
 	if !ok {
 		// Default deny if workspace not registered and data is sensitive
 		return fmt.Errorf("IFC_VIOLATION: sensitive data (%s) cannot be exported without registered workspace clearance", class)
+	}
+	if destinationHost == "" || class > ws.MaxClassification {
+		return fmt.Errorf("IFC_VIOLATION: destination or classification is not cleared")
 	}
 
 	for _, allowed := range ws.AllowedDestinations {

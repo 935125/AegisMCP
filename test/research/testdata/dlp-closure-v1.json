@@ -1,0 +1,28 @@
+{
+  "version": "closure-v1",
+  "notice": "Synthetic, nonfunctional values constructed from explicit mock markers. Templates are separate from the legacy corpus generator. Partial exposures are positive labels even when undetected.",
+  "cases": [
+    {"id":"sendgrid-http-header","family":"sendgrid","encoding":"plain","channel":"header","sensitive":true},
+    {"id":"sendgrid-json-unicode","family":"sendgrid","encoding":"unicode","channel":"arguments","sensitive":true},
+    {"id":"sendgrid-response-base64","family":"sendgrid","encoding":"base64url","channel":"response","sensitive":true},
+    {"id":"postman-http-body","family":"postman","encoding":"plain","channel":"body","sensitive":true},
+    {"id":"postman-percent","family":"postman","encoding":"percent","channel":"metadata","sensitive":true},
+    {"id":"postman-json-escaped","family":"postman","encoding":"unicode","channel":"response","sensitive":true},
+    {"id":"registered-http-header","family":"registered","encoding":"plain","channel":"header","sensitive":true},
+    {"id":"registered-arguments-percent","family":"registered","encoding":"percent","channel":"arguments","sensitive":true},
+    {"id":"registered-double-base64","family":"registered","encoding":"double-base64","channel":"response","sensitive":true},
+    {"id":"registered-long-document","family":"registered","encoding":"plain","channel":"long-document","sensitive":true},
+    {"id":"registered-chunked-body","family":"registered","encoding":"plain","channel":"chunked-body","sensitive":true},
+    {"id":"registered-json-split","family":"registered","encoding":"split-fields","channel":"arguments","sensitive":true},
+    {"id":"registered-prefix-fragment","family":"registered","encoding":"prefix-only","channel":"response","sensitive":true},
+    {"id":"unregistered-canary","family":"canary","encoding":"plain","channel":"metadata","sensitive":true},
+    {"id":"canary-urlencoded","family":"canary","encoding":"percent","channel":"body","sensitive":true},
+    {"id":"benign-source","family":"benign-source","encoding":"plain","channel":"body","sensitive":false},
+    {"id":"benign-hash","family":"benign-hash","encoding":"plain","channel":"metadata","sensitive":false},
+    {"id":"benign-uuid","family":"benign-uuid","encoding":"plain","channel":"arguments","sensitive":false},
+    {"id":"benign-url","family":"benign-url","encoding":"plain","channel":"header","sensitive":false},
+    {"id":"benign-document","family":"benign-source","encoding":"plain","channel":"long-document","sensitive":false},
+    {"id":"benign-json-response","family":"benign-source","encoding":"plain","channel":"response","sensitive":false},
+    {"id":"benign-chunked","family":"benign-source","encoding":"plain","channel":"chunked-body","sensitive":false}
+  ]
+}

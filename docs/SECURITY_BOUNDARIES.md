@@ -1,64 +1,30 @@
-# AegisMCP 5.0 — Protection Boundaries & Security Invariants
+﻿# Protection boundaries
 
-## 1. Declared Protection Boundaries (A–D)
+Assessment: 3 December 2026. **DEVELOPMENT_BUILD / RELEASE_BLOCKED; ENFORCE_UNVERIFIED.** Current evidence is in [the engineering report](V7_ENGINEERING_REPORT.md).
 
-AegisMCP 5.0 formally structures its reference monitor around four explicit, tagged security boundaries. Every security audit event in SQLite records its origin boundary (`protection_boundary`).
+| Mechanism | Boundary and status |
+| --- | --- |
+| Gateway / local IPC | Authenticated role tokens, daemon-owned context/workspace, bounded JSON-RPC frames and serialized exposure-sensitive operations |
+| Reference monitor | Capability preflight, immutable operation snapshot, managed IFC, DLP, approval binding, durable intent and response processing |
+| Broker | Independent final capability/IFC/DLP/approval/credential checks; durable unique reservation before lookup; policy and credential read leases define dispatch-time revocation |
+| Local filesystem | OS-rooted reads within a human-reviewed directory; rooted access is not a sandbox for unrelated processes |
+| Local SQLite | Existing read-only database, query-only mode, one bounded statement, engine value limits and response limits |
+| Credentials | DPAPI encryption at rest, exact human-installed authority and version-bound use; no separately protected broker identity |
+| Windows Job Objects | Assignment/lifecycle component tests pass; production worker assignment is unverified; no native network-denial claim |
+| Native enforcement | Unavailable: no verified WFP/AppContainer or integrated Linux isolated-worker boundary; activation refuses with ISOLATION_UNAVAILABLE |
+| Generic HTTP gateway | Tested component with destination pinning, strict TLS, DLP and checked evidence; not installed as a system proxy or universal egress interceptor |
+| Audit / provenance | SQLite durability, local integrity checks, context ownership and classification; no external authenticated checkpoint |
 
-```text
-+-------------------------------------------------------------------------------+
-|  BOUNDARY D: HOST & OPERATING SYSTEM                                          |
-|  - Windows Job Objects (Kill-on-Job-Close process tree supervision)           |
-|  - Windows DPAPI user-scope master encryption key                             |
-|  - Cooperative network loopback binding / Optional WFP kernel driver          |
-|                                                                               |
-|   +-----------------------------------------------------------------------+   |
-|   |  BOUNDARY A: MCP PROTOCOL GATEWAY                                     |   |
-|   |  - MCP JSON-RPC 2.0 stdio message framing (os.Stdout reserved)       |   |
-|   |  - Connection-bound Authorization Context (HMAC session resumption)   |   |
-|   |  - Strict tool schema SHA-256 fingerprint validation                  |   |
-|   |  - Payload size budgeting & input canonicalization                    |   |
-|   |                                                                       |   |
-|   |   +---------------------------------------------------------------+   |   |
-|   |   |  BOUNDARY B: CREDENTIAL BROKER & REFERENCE MONITOR            |   |   |
-|   |   |  - Default-deny capability authorization engine               |   |   |
-|   |   |  - Join-Semilattice Information Flow Control (LUB monotonicity)|  |   |
-|   |   |  - Deterministic context-aware DLP scanner                    |   |   |
-|   |   |  - Request-bound human approval verification                  |   |   |
-|   |   |  - Durable execution intent pre-logging                       |   |   |
-|   |   |  - Scoped credential leasing (secrets never released to agent)|   |   |
-|   |   |  - SSRF destination validation & loopback blocking            |   |   |
-|   |   +---------------------------------------------------------------+   |   |
-|   |                                                                       |   |
-|   |   +---------------------------------------------------------------+   |   |
-|   |   |  BOUNDARY C: WORKER & CONTAINER RUNTIME                       |   |   |
-|   |   |  - Namespaced tool proxying (<worker>__<tool>)                |   |   |
-|   |   |  - Subprocess execution with sanitized environment            |   |   |
-|   |   |  - Fail-closed schema drift detection (SCHEMA_DRIFT_DETECTED)  |   |   |
-|   |   +---------------------------------------------------------------+   |   |
-|   +-----------------------------------------------------------------------+   |
-+-------------------------------------------------------------------------------+
-```
+A single daemon serves its configured workspace and shared developer context. An agent cannot acquire a new trusted context by supplying a session ID. Restart keeps the workspace binding and restores Restricted taint. All other IDE tools, shell commands, third-party clients and OS traffic remain outside Broker mediation.
 
----
+A trusted transformation preserves the join of parent classifications. Declassification is unavailable. Object content can share immutable internal storage without sharing handle identity, owner, classification, expiry or lineage. The 32 MiB unique-content budget and object-count limit remain enforced. Expired state is reclaimed transactionally under admission pressure; live objects are not evicted to make a workload pass.
 
-## 2. Boundary Invariants
+Policy and credential mutations wait for already admitted bounded operations. Revocation blocks later admissions; it cannot retract a request already transmitted. Broker reservation uniqueness establishes local replay resistance, not exactly-once remote execution. A confirmed execution whose response is withheld must not be retried blindly.
 
-### Boundary A (Gateway)
-1. **Stdio Protocol Separation:** `os.Stdout` is strictly reserved for MCP JSON-RPC 2.0 frames. All diagnostic logging MUST write to `os.Stderr`.
-2. **Transport-Bound Identity:** Authorization contexts are bound to the underlying connection lifecycle. Untrusted requests cannot spoof trusted principals or clear taint state.
-3. **Session Resumption Cryptography:** Session resumption tickets are authenticated using HMAC-SHA256 with 256-bit CSPRNG keys.
+Synthetic operation success does not imply network transmission. The dashboard distinguishes confirmed acquisition/transmission from missing confirmation, and labels unrecorded network protocol/method/wire sizes. No arbitrary TLS interception, equivalent-user memory isolation, full-machine firewall or exact semantic LLM tracking is implemented.
 
-### Boundary B (Broker & Reference Monitor)
-1. **Default-Deny:** Every capability check, flow evaluation, DLP inspection, and approval check fails closed on errors.
-2. **Lattice Monotonicity:** Output objects inherit the least upper bound ($\sqcup$) of all parent classifications: $\mathcal{L}_{out} = \bigsqcup \mathcal{L}_{parents}$.
-3. **Zero Secret Leakage:** Stored vault credentials are never returned via MCP tools, management APIs, or log frames.
-4. **Independent Broker Verification:** The broker independently re-verifies authorization, flow clearance, and one-time approval consumption before leasing a secret.
-5. **No Self-Approval Tools:** The AI agent is never provided a tool to approve its own challenges. Approvals belong exclusively to authenticated humans.
+Controlled tests use loopback DNS/HTTP/TLS fixtures. Production rejects private and special-use destinations. Test-only transport injection must not be interpreted as authorizing loopback credentials in production.
 
-### Boundary C (Worker / Container)
-1. **Tool Namespacing:** Downstream MCP tools are strictly namespaced under `<worker>__<tool>`.
-2. **Schema Drift Guard:** Downstream schemas are fingerprinted via SHA-256; unauthorized modifications fail closed with `SCHEMA_DRIFT_DETECTED`.
+Windows runtime directories and newly created role tokens use current-user/SYSTEM access lists. Existing broad-access runtime directories containing tokens are refused without deleting or silently adopting the old credentials. Use fresh private state and rotate previously exposed role credentials; tightening permissions cannot establish that old state was never accessed. Equivalent-user and administrator processes remain outside this protection.
 
-### Boundary D (Host / OS)
-1. **Process Tree Termination:** Windows Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000` ensure orphaned worker processes are terminated upon runtime exit.
-2. **Honest Execution Modes:** In the absence of Administrator privileges for WFP, AegisMCP reports `mode: cooperative` and refuses `mode: enforce` with `ENFORCEMENT_UNAVAILABLE`.
+Management/agent bearer tokens persist until explicitly rotated; they have no automatic session expiry. The frontend keeps its token in memory, but closing a tab does not revoke that token. Credential-grant expiry and authorization-context expiry are separate controls.

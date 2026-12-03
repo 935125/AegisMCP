@@ -4,16 +4,16 @@ package broker
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
-	"path"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/approval"
+	"github.com/intern_ali/aegismcp/internal/destination"
 	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
@@ -30,13 +30,32 @@ type Provider interface {
 	Execute(context.Context, string, string, json.RawMessage, string) (*ProviderResult, error)
 }
 
+// OperationDescriptor is trusted adapter metadata for the actual serialized
+// request. Credential-backed adapters must implement OperationDescriber.
+type OperationDescriptor struct {
+	Origin, Path, Scope, Method string
+	ReadOnly                    bool
+}
+type OperationDescriber interface {
+	DescribeOperation(action, resource string) (OperationDescriptor, error)
+}
+
 type ProviderResult struct {
-	Success  bool            `json:"success"`
-	Data     json.RawMessage `json:"data,omitempty"`
-	Mock     bool            `json:"mock"`
-	Provider string          `json:"provider"`
-	Action   string          `json:"action"`
-	Resource string          `json:"resource"`
+	Success  bool              `json:"success"`
+	Data     json.RawMessage   `json:"data,omitempty"`
+	Mock     bool              `json:"mock"`
+	Provider string            `json:"provider"`
+	Action   string            `json:"action"`
+	Resource string            `json:"resource"`
+	Receipt  *ExecutionReceipt `json:"receipt,omitempty"`
+}
+
+type ExecutionReceipt struct {
+	ExecutionID           string `json:"execution_id"`
+	Outcome               string `json:"outcome"`
+	CredentialUsed        bool   `json:"credential_used"`
+	TransmissionConfirmed bool   `json:"transmission_confirmed"`
+	Origin                string `json:"origin"`
 }
 
 type ExecuteRequest struct {
@@ -51,6 +70,8 @@ type ExecuteRequest struct {
 	ObjectHandles        []string
 	ChallengeID          string
 	GatewayPolicyVersion int // diagnostic only; never an authorization assertion
+	WorkspaceID          string
+	ExecutionID          string
 }
 
 type Broker struct {
@@ -85,6 +106,32 @@ func (b *Broker) SetAuditStore(audit *telemetry.Store) {
 	b.audit = audit
 }
 
+// CredentialVersion exposes nonsecret authority metadata for approval binding.
+func (b *Broker) CredentialVersion(alias, provider string) (uint64, error) {
+	if alias == "" {
+		return 0, nil
+	}
+	if b.vault == nil {
+		return 0, fmt.Errorf("broker: credential authority unavailable")
+	}
+	meta, err := b.vault.GetMetadata(alias)
+	if err != nil || meta.Provider != provider || !meta.Available || meta.Version == 0 {
+		return 0, fmt.Errorf("broker: credential authority unavailable")
+	}
+	return meta.Version, nil
+}
+
+func (b *Broker) DescribeOperation(provider, action, resource string) (OperationDescriptor, error) {
+	b.mu.RLock()
+	adapter := b.providers[provider]
+	b.mu.RUnlock()
+	described, ok := adapter.(OperationDescriber)
+	if !ok {
+		return OperationDescriptor{}, fmt.Errorf("broker: trusted operation descriptor unavailable")
+	}
+	return described.DescribeOperation(action, resource)
+}
+
 func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderResult, error) {
 	if input == nil || b.policy == nil || b.provenance == nil || b.scanner == nil || b.approval == nil || b.vault == nil {
 		return nil, fmt.Errorf("broker: invalid request or unavailable security control")
@@ -112,6 +159,13 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		auth.ID != req.ContextID || auth.Principal.ID != req.Principal {
 		return nil, fmt.Errorf("broker: trusted authorization context mismatch")
 	}
+	if auth.WorkspaceID == "" {
+		return nil, fmt.Errorf("broker: trusted workspace unavailable")
+	}
+	if req.WorkspaceID != "" && req.WorkspaceID != auth.WorkspaceID {
+		return nil, fmt.Errorf("broker: workspace substitution denied")
+	}
+	req.WorkspaceID = auth.WorkspaceID
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("broker: execution cancelled")
 	}
@@ -142,6 +196,23 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 	if err := provider.ValidateRequest(req.Action, req.Resource, req.Args); err != nil {
 		return nil, fmt.Errorf("broker: invalid provider operation")
 	}
+	var operation OperationDescriptor
+	if described, ok := provider.(OperationDescriber); ok {
+		operation, err = described.DescribeOperation(req.Action, req.Resource)
+		if err != nil {
+			return nil, fmt.Errorf("broker: invalid effective destination")
+		}
+	} else if req.CredentialAlias != "" {
+		return nil, fmt.Errorf("broker: trusted destination descriptor required")
+	}
+	if strings.HasPrefix(operation.Origin, "https://") {
+		target, err := destination.Parse(operation.Origin + operation.Path)
+		if err != nil || target.Origin != operation.Origin || target.Path != operation.Path {
+			return nil, fmt.Errorf("broker: noncanonical effective destination")
+		}
+	} else if operation.Origin != "" && !strings.HasPrefix(operation.Origin, "mock://") {
+		return nil, fmt.Errorf("broker: unsupported destination transport")
+	}
 	decision := b.policy.Evaluate(&policy.Request{Principal: req.Principal, ContextID: req.ContextID,
 		Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource})
 	if !decision.Allowed && decision.Code != policy.DecisionApprovalRequired {
@@ -155,7 +226,7 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 
 	// Every supported outbound operation targets an external/public sink. A caller
 	// cannot upgrade its trust using a destination classification argument.
-	outbound := req.Action != "document.read" && req.Action != "repository.read" && req.Action != "issue.list"
+	outbound := !operation.ReadOnly
 	if outbound && auth.GetTaintClassification() > identity.ClassPublic {
 		return nil, fmt.Errorf("broker: DATA_FLOW_DENIED: context exposure prohibits public output")
 	}
@@ -203,25 +274,55 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 			return nil, fmt.Errorf("broker: DATA_FLOW_DENIED: unmanaged output is not authorized")
 		}
 	}
+	credentialVersion, err := b.CredentialVersion(req.CredentialAlias, req.Provider)
+	if err != nil {
+		return nil, err
+	}
+	argsDigest := sha256.Sum256([]byte(canon))
+	if req.ExecutionID == "" {
+		raw := make([]byte, 16)
+		if _, err := rand.Read(raw); err != nil {
+			return nil, fmt.Errorf("broker: execution identity unavailable")
+		}
+		req.ExecutionID = "exec_" + hex.EncodeToString(raw)
+	}
+	expires := time.Now().Add(30 * time.Second)
+	if auth.ExpiresAt.Before(expires) {
+		expires = auth.ExpiresAt
+	}
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expires) {
+		expires = deadline
+	}
+	use := vault.CredentialUse{Principal: req.Principal, ContextID: req.ContextID, WorkspaceID: req.WorkspaceID, Tool: req.Tool, Provider: req.Provider, Action: req.Action,
+		Origin: operation.Origin, Resource: req.Resource, Scope: operation.Scope, Version: credentialVersion, ExecutionID: req.ExecutionID, ArgsDigest: hex.EncodeToString(argsDigest[:]), PolicyVersion: decision.PolicyVersion, ExpiresAt: expires}
+	if req.CredentialAlias != "" {
+		if err := b.vault.AuthorizeUse(req.CredentialAlias, use); err != nil {
+			return nil, fmt.Errorf("broker: credential authority denied")
+		}
+	}
+	reservation := telemetry.Reservation{ExecutionID: req.ExecutionID, ApprovalID: req.ChallengeID, Principal: req.Principal, ContextID: req.ContextID, WorkspaceID: req.WorkspaceID,
+		Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource, Origin: operation.Origin, Path: operation.Path, Method: operation.Method,
+		CredentialAlias: req.CredentialAlias, CredentialScope: operation.Scope, ArgsDigest: use.ArgsDigest, CredentialVersion: credentialVersion, PolicyVersion: decision.PolicyVersion, ExpiresAt: expires}
+	reserve := func() error { return audit.ReserveExecution(ctx, reservation) }
 	if decision.RequiresApproval || req.ChallengeID != "" {
 		if req.ChallengeID == "" {
 			return nil, fmt.Errorf("broker: APPROVAL_REQUIRED")
 		}
-		_, err = b.approval.ConsumeBound(req.ChallengeID, approval.BindingInputs{
+		_, err = b.approval.ConsumeBoundReserved(req.ChallengeID, approval.BindingInputs{
 			Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool, Provider: req.Provider,
 			Action: req.Action, Resource: req.Resource, CanonArgs: canon, ObjectIDs: req.ObjectHandles,
 			ObjectHashes: hashes, PolicyVersion: decision.PolicyVersion, CapabilityID: decision.CapabilityID,
-			CredentialAlias: req.CredentialAlias,
-		})
+			CredentialAlias:   req.CredentialAlias,
+			CredentialVersion: credentialVersion,
+			WorkspaceID:       req.WorkspaceID, DestinationOrigin: operation.Origin, CredentialScope: operation.Scope,
+		}, reserve)
 		if err != nil {
 			return nil, fmt.Errorf("broker: approval verification failed")
 		}
+	} else if err := reserve(); err != nil {
+		return nil, fmt.Errorf("broker: execution reservation denied")
 	}
-	rawID := make([]byte, 16)
-	if _, err := rand.Read(rawID); err != nil {
-		return nil, fmt.Errorf("broker: execution identity unavailable")
-	}
-	intentID := "exec_" + hex.EncodeToString(rawID)
+	intentID := req.ExecutionID
 	if err := audit.Record(ctx, &telemetry.Event{
 		EventType:          telemetry.EventAuthDecision,
 		Principal:          req.Principal,
@@ -242,9 +343,6 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 	}); err != nil {
 		return nil, fmt.Errorf("broker: AUDIT_UNAVAILABLE")
 	}
-	if err := audit.RecordIntent(ctx, intentID, req.Principal, req.Tool, req.Action, req.Resource); err != nil {
-		return nil, fmt.Errorf("broker: AUDIT_UNAVAILABLE")
-	}
 	// Do not expose adapter error strings or raw responses in durable evidence.
 	finish := func(status string) error {
 		outcomeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -252,41 +350,76 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		return audit.ReconcileOutcome(outcomeCtx, intentID, status, "")
 	}
 	credential := ""
+	failure := func(reason string, dispatched bool) (*ProviderResult, error) {
+		outcome := "NOT_DISPATCHED"
+		if dispatched {
+			outcome = "INDETERMINATE"
+		}
+		return &ProviderResult{Receipt: &ExecutionReceipt{ExecutionID: intentID, Outcome: outcome, CredentialUsed: credential != "", Origin: operation.Origin}}, fmt.Errorf("broker: %s", reason)
+	}
 	if req.CredentialAlias != "" {
-		credential, err = b.vault.ResolveAuthorized(req.CredentialAlias, req.Provider, req.Action)
+		credential, err = b.vault.ResolveForUse(req.CredentialAlias, use)
 		if err != nil {
 			_ = finish("FAILED")
 			return nil, fmt.Errorf("broker: credential scope or retrieval denied")
 		}
+		if err := audit.Record(ctx, &telemetry.Event{EventType: telemetry.EventBrokerExecute, Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool,
+			Provider: req.Provider, Action: req.Action, Resource: req.Resource, DecisionCode: "CREDENTIAL_ACQUIRED", RedactedReason: fmt.Sprintf("Credential alias %s version %d acquired for authorized operation", req.CredentialAlias, credentialVersion),
+			ApprovalRef: req.ChallengeID, PolicyVersion: decision.PolicyVersion, ProtectionBoundary: telemetry.BoundaryBroker, Allowed: true}); err != nil {
+			_ = finish("FAILED")
+			return failure("credential use evidence unavailable", false)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		_ = finish("FAILED")
-		return nil, fmt.Errorf("broker: execution cancelled")
+		return failure("execution cancelled", false)
+	}
+	if auth.IsExpired() {
+		_ = finish("FAILED")
+		return failure("context expired before dispatch", false)
+	}
+	if req.CredentialAlias != "" {
+		releaseUse, err := b.vault.HoldUse(req.CredentialAlias, use)
+		if err != nil {
+			_ = finish("FAILED")
+			return failure("credential revoked before dispatch", false)
+		}
+		defer releaseUse()
 	}
 	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	if err := audit.Record(ctx, &telemetry.Event{EventType: telemetry.EventBrokerExecute, Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource,
+		DecisionCode: "DISPATCH_STARTED", RedactedReason: "Execution reservation " + intentID + " entering trusted adapter", ApprovalRef: req.ChallengeID, PolicyVersion: decision.PolicyVersion, Allowed: true, ProtectionBoundary: telemetry.BoundaryBroker}); err != nil {
+		_ = finish("FAILED")
+		return failure("dispatch evidence unavailable", false)
+	}
 	result, err := provider.Execute(execCtx, req.Action, req.Resource, req.Args, credential)
 	if err != nil || result == nil {
 		_ = finish("INDETERMINATE")
-		return nil, fmt.Errorf("broker: provider outcome indeterminate; do not automatically retry")
+		return failure("provider outcome indeterminate; do not automatically retry", true)
 	}
 	if !result.Success {
 		_ = finish("FAILED")
-		return nil, fmt.Errorf("broker: provider rejected execution")
+		return failure("provider rejected execution", true)
+	}
+	result.Receipt = &ExecutionReceipt{ExecutionID: intentID, Outcome: "CONFIRMED", CredentialUsed: credential != "", TransmissionConfirmed: strings.HasPrefix(operation.Origin, "https://") && !result.Mock, Origin: operation.Origin}
+	withhold := func(reason string) (*ProviderResult, error) {
+		result.Data = nil
+		return result, fmt.Errorf("broker: %s; execution confirmed, do not retry", reason)
 	}
 	if err := finish("COMPLETED"); err != nil {
-		return nil, fmt.Errorf("broker: outcome evidence unavailable; do not automatically retry")
+		return withhold("outcome evidence unavailable")
 	}
 	if len(result.Data) > 1<<20 || !json.Valid(result.Data) {
-		return nil, fmt.Errorf("broker: invalid or oversized provider response")
+		return withhold("invalid or oversized provider response")
 	}
 	decoded := decodedStrings(result.Data)
 	if credential != "" && (strings.Contains(string(result.Data), credential) || strings.Contains(decoded, credential)) {
-		return nil, fmt.Errorf("broker: sensitive provider response withheld")
+		return withhold("sensitive provider response withheld")
 	}
 	for _, payload := range []string{string(result.Data), decoded} {
 		if scan := b.scanner.Scan(payload); scan.Blocked {
-			return nil, fmt.Errorf("broker: sensitive provider response withheld")
+			return withhold("sensitive provider response withheld")
 		}
 	}
 	result.Provider, result.Action, result.Resource = req.Provider, req.Action, req.Resource
@@ -321,62 +454,9 @@ func decodedStrings(raw json.RawMessage) string {
 	return out.String()
 }
 
-// CanonicalizeDestination normalizes target URLs:
-// - Verifies valid URL structure
-// - Normalizes scheme (forces http or https, default https)
-// - Lowercases host and strips default ports (80 for http, 443 for https)
-// - Cleans path resolving duplicate slashes and relative path traversal
+// CanonicalizeDestination applies the shared strict HTTPS destination policy.
+// Ambiguous paths, downgrades and unsupported ports are rejected, never repaired.
 func CanonicalizeDestination(rawURL string) (string, error) {
-	if rawURL == "" {
-		return "", fmt.Errorf("empty destination URL")
-	}
-
-	parsedStr := rawURL
-	if !strings.Contains(parsedStr, "://") {
-		parsedStr = "https://" + parsedStr
-	}
-
-	u, err := url.Parse(parsedStr)
-	if err != nil {
-		return "", fmt.Errorf("invalid destination URL format: %w", err)
-	}
-
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("unsupported scheme %q (only http and https allowed)", scheme)
-	}
-
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return "", fmt.Errorf("missing host in destination URL")
-	}
-
-	port := u.Port()
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		port = ""
-	}
-
-	hostPort := host
-	if port != "" {
-		hostPort = host + ":" + port
-	}
-
-	cleanPath := path.Clean(u.Path)
-	if cleanPath == "." || cleanPath == "" {
-		cleanPath = "/"
-	} else if !strings.HasPrefix(cleanPath, "/") {
-		cleanPath = "/" + cleanPath
-	}
-
-	var b strings.Builder
-	b.WriteString(scheme)
-	b.WriteString("://")
-	b.WriteString(hostPort)
-	b.WriteString(cleanPath)
-	if u.RawQuery != "" {
-		b.WriteString("?")
-		b.WriteString(u.RawQuery)
-	}
-
-	return b.String(), nil
+	target, err := destination.Parse(rawURL)
+	return target.URL, err
 }

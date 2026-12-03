@@ -15,6 +15,8 @@ import {
 export type PageId =
   | 'overview'
   | 'events'
+  | 'network'
+  | 'coverage'
   | 'flow'
   | 'policies'
   | 'approvals'
@@ -28,16 +30,20 @@ interface SidebarProps {
   currentPage: PageId;
   onSelectPage: (page: PageId) => void;
   pendingApprovalsCount: number;
+  version?: string;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentPage,
   onSelectPage,
   pendingApprovalsCount,
+  version,
 }) => {
   const items: { id: PageId; label: string; icon: React.ReactNode; badge?: number }[] = [
     { id: 'overview', label: 'Overview', icon: <Activity className="w-4 h-4" /> },
     { id: 'events', label: 'Live Events', icon: <ShieldAlert className="w-4 h-4" /> },
+    { id: 'network', label: 'Network Inspector', icon: <Activity className="w-4 h-4" /> },
+    { id: 'coverage', label: 'Security Coverage', icon: <ShieldAlert className="w-4 h-4" /> },
     { id: 'flow', label: 'Info Flow Graph', icon: <GitBranch className="w-4 h-4" /> },
     { id: 'policies', label: 'Capability Policies', icon: <FileCode2 className="w-4 h-4" /> },
     {
@@ -63,7 +69,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="font-bold text-sm tracking-wider text-slate-100 flex items-center gap-1.5">
             AEGISMCP
             <span className="text-[10px] px-1.5 py-0.2 bg-blue-900/60 text-blue-300 border border-blue-700/50 rounded">
-              2.0
+              {version || 'Unavailable'}
             </span>
           </div>
           <div className="text-[11px] text-slate-400 font-mono">Security Runtime</div>

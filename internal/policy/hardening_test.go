@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+func TestUnsupportedConstraintsCannotSilentlyBroadenGrant(t *testing.T) {
+	for _, field := range []string{"single_use", "max_execution_count", "workspace", "http_methods", "url_paths", "credential_scope", "classification"} {
+		t.Run(field, func(t *testing.T) {
+			cap := policy.Capability{ID: "fixture", Principal: "developer", Provider: "fixture", Actions: []string{"read"}, Resources: []string{"*"}}
+			switch field {
+			case "single_use":
+				cap.SingleUse = true
+			case "max_execution_count":
+				cap.MaxExecutionCount = 1
+			case "workspace":
+				cap.Workspace = "workspace-default"
+			case "http_methods":
+				cap.HTTPMethods = []string{"GET"}
+			case "url_paths":
+				cap.URLPaths = []string{"/safe"}
+			case "credential_scope":
+				cap.CredentialScope = "read"
+			case "classification":
+				cap.Classification = "public"
+			}
+			if _, err := policy.NewEngine(&policy.PolicyFile{Version: 1, Default: "deny", Capabilities: []policy.Capability{cap}}); err == nil {
+				t.Fatal("unsupported constraint activated")
+			}
+		})
+	}
+}
+
 func TestPolicySnapshotsCannotMutateAuthorization(t *testing.T) {
 	pf, err := policy.Parse([]byte(basePolicy))
 	if err != nil {
@@ -93,10 +120,44 @@ func TestActivationWaitsForExecutionAndInvalidatesOldVersion(t *testing.T) {
 }
 
 func TestPreviewDoesNotSpendFinalExecutionRateBudget(t *testing.T) {
- pf:=&policy.PolicyFile{Version:1,Default:"deny",Capabilities:[]policy.Capability{{ID:"limited",Principal:"developer",Provider:"fixture",Actions:[]string{"read"},Resources:[]string{"demo/item"},RequestsPerMinute:1}}}
- eng,err:=policy.NewEngine(pf);if err!=nil{t.Fatal(err)}
- req:=&policy.Request{Principal:"developer",Provider:"fixture",Action:"read",Resource:"demo/item"}
- for i:=0;i<10;i++{if !eng.Preview(req).Allowed{t.Fatal("preflight unexpectedly denied")}}
- if !eng.Evaluate(req).Allowed {t.Fatal("preflight spent execution budget")}
- if eng.Evaluate(req).Code!=policy.DecisionRateLimitExceeded {t.Fatal("execution rate limit disabled")}
+	pf := &policy.PolicyFile{Version: 1, Default: "deny", Capabilities: []policy.Capability{{ID: "limited", Principal: "developer", Provider: "fixture", Actions: []string{"read"}, Resources: []string{"demo/item"}, RequestsPerMinute: 1}}}
+	eng, err := policy.NewEngine(pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &policy.Request{Principal: "developer", Provider: "fixture", Action: "read", Resource: "demo/item"}
+	for i := 0; i < 10; i++ {
+		if !eng.Preview(req).Allowed {
+			t.Fatal("preflight unexpectedly denied")
+		}
+	}
+	if !eng.Evaluate(req).Allowed {
+		t.Fatal("preflight spent execution budget")
+	}
+	if eng.Evaluate(req).Code != policy.DecisionRateLimitExceeded {
+		t.Fatal("execution rate limit disabled")
+	}
+}
+
+func TestReloadedRateLimitUsesNewPolicyBudget(t *testing.T) {
+	pf := &policy.PolicyFile{Version: 1, Default: "deny", Capabilities: []policy.Capability{{ID: "same-capability", Principal: "developer", Provider: "fixture", Actions: []string{"read"}, Resources: []string{"demo/item"}, RequestsPerMinute: 100}}}
+	eng, err := policy.NewEngine(pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &policy.Request{Principal: "developer", Provider: "fixture", Action: "read", Resource: "demo/item"}
+	if !eng.Evaluate(req).Allowed {
+		t.Fatal("initial grant denied")
+	}
+	pf.Version = 2
+	pf.Capabilities[0].RequestsPerMinute = 1
+	if err := eng.Reload(pf); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.Evaluate(req).Allowed {
+		t.Fatal("first new-policy admission denied")
+	}
+	if eng.Evaluate(req).Code != policy.DecisionRateLimitExceeded {
+		t.Fatal("reloaded policy retained the broader old rate budget")
+	}
 }

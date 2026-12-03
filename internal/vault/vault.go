@@ -33,6 +33,7 @@ type CredentialMetadata struct {
 	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
 	RotationStatus string     `json:"rotation_status"`
 	Available      bool       `json:"available"`
+	Version        uint64     `json:"version"`
 }
 
 // entry is the internal encrypted storage record.
@@ -43,6 +44,9 @@ type entry struct {
 	CreatedAt    time.Time  `json:"created_at"`
 	LastUsedAt   *time.Time `json:"last_used_at,omitempty"`
 	EncryptedB64 string     `json:"encrypted_b64"` // DPAPI-encrypted base64 value
+	Version      uint64     `json:"version"`
+	Revoked      bool       `json:"revoked,omitempty"`
+	Authority    *Authority `json:"authority,omitempty"`
 }
 
 // Vault manages credential storage and retrieval.
@@ -91,6 +95,9 @@ func (v *Vault) AttachRegistry(registry *scanner.Registry) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for alias, e := range v.entries {
+		if e.Revoked {
+			continue
+		}
 		value := ""
 		if v.memMode {
 			value = v.memSecrets[alias]
@@ -199,6 +206,17 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 	defer v.mu.Unlock()
 
 	now := time.Now()
+	version := uint64(1)
+	var authority *Authority
+	if old := v.entries[alias]; old != nil {
+		version = entryVersion(old) + 1
+		if old.Provider == provider && old.Scope == scope && !old.Revoked {
+			authority = old.Authority
+		}
+		if version == 0 {
+			return fmt.Errorf("vault: credential version exhausted")
+		}
+	}
 	// Enroll before commit so an enrollment failure cannot install an unscanned
 	// credential. Failed persistence may retain an extra DLP match conservatively.
 	if v.registry != nil {
@@ -213,6 +231,8 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 			Provider:  provider,
 			Scope:     scope,
 			CreatedAt: now,
+			Version:   version,
+			Authority: authority,
 		}
 		v.memSecrets[alias] = secretValue
 		return nil
@@ -230,6 +250,8 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 		Scope:        scope,
 		CreatedAt:    now,
 		EncryptedB64: encrypted,
+		Version:      version,
+		Authority:    authority,
 	}
 	old, exists := v.entries[alias]
 	v.entries[alias] = e
@@ -257,10 +279,21 @@ func (v *Vault) ResolveSecret(alias string) (string, error) {
 // before retrieval, including when a credential is rotated concurrently.
 // Scopes are exact action names separated by spaces or commas; '*' is explicit.
 func (v *Vault) ResolveAuthorized(alias, provider, action string) (string, error) {
+	return v.resolveAuthorizedVersion(alias, provider, action, 0)
+}
+
+func (v *Vault) ResolveAuthorizedVersion(alias, provider, action string, version uint64) (string, error) {
+	if version == 0 {
+		return "", fmt.Errorf("vault: credential version required")
+	}
+	return v.resolveAuthorizedVersion(alias, provider, action, version)
+}
+
+func (v *Vault) resolveAuthorizedVersion(alias, provider, action string, version uint64) (string, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	e, ok := v.entries[alias]
-	if !ok || e.Provider != provider {
+	if !ok || e.Revoked || e.Provider != provider || version != 0 && entryVersion(e) != version {
 		return "", fmt.Errorf("vault: credential provider scope denied")
 	}
 	allowed := false
@@ -285,7 +318,7 @@ func (v *Vault) ResolutionCount() uint64 {
 func (v *Vault) resolveLocked(alias string) (string, error) {
 
 	e, ok := v.entries[alias]
-	if !ok {
+	if !ok || e.Revoked {
 		return "", fmt.Errorf("vault: alias %q not found", alias)
 	}
 
@@ -322,6 +355,9 @@ func (v *Vault) Metadata() []CredentialMetadata {
 	defer v.mu.RUnlock()
 	result := make([]CredentialMetadata, 0, len(v.entries))
 	for _, e := range v.entries {
+		if e.Revoked {
+			continue
+		}
 		var used *time.Time
 		if e.LastUsedAt != nil {
 			at := *e.LastUsedAt
@@ -335,9 +371,17 @@ func (v *Vault) Metadata() []CredentialMetadata {
 			LastUsedAt:     used,
 			RotationStatus: "unknown",
 			Available:      true,
+			Version:        entryVersion(e),
 		})
 	}
 	return result
+}
+
+func entryVersion(e *entry) uint64 {
+	if e.Version == 0 {
+		return 1
+	}
+	return e.Version
 }
 
 // GetMetadata retrieves metadata for a specific credential alias.
@@ -345,7 +389,7 @@ func (v *Vault) GetMetadata(alias string) (*CredentialMetadata, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
 	e, ok := v.entries[alias]
-	if !ok {
+	if !ok || e.Revoked {
 		return nil, fmt.Errorf("vault: alias %q not found", alias)
 	}
 	var used *time.Time
@@ -361,6 +405,7 @@ func (v *Vault) GetMetadata(alias string) (*CredentialMetadata, error) {
 		LastUsedAt:     used,
 		RotationStatus: "current",
 		Available:      true,
+		Version:        entryVersion(e),
 	}, nil
 }
 
@@ -372,7 +417,17 @@ func (v *Vault) Remove(alias string) error {
 		return fmt.Errorf("vault: alias %q not found", alias)
 	}
 	old := v.entries[alias]
-	delete(v.entries, alias)
+	if old.Revoked {
+		return fmt.Errorf("vault: alias already revoked")
+	}
+	copy := *old
+	copy.Revoked = true
+	copy.EncryptedB64 = ""
+	copy.Version = entryVersion(old) + 1
+	if copy.Version == 0 {
+		return fmt.Errorf("vault: credential version exhausted")
+	}
+	v.entries[alias] = &copy
 	if v.memMode {
 		delete(v.memSecrets, alias)
 		return nil
@@ -429,7 +484,7 @@ func (v *Vault) load() error {
 		return fmt.Errorf("vault: credential index capacity exceeded")
 	}
 	for _, e := range entries {
-		if e == nil || !safeName(e.Alias) || !safeName(e.Provider) || e.EncryptedB64 == "" || len(e.EncryptedB64) > 128<<10 || len(e.Scope) > 4096 {
+		if e == nil || !safeName(e.Alias) || !safeName(e.Provider) || (!e.Revoked && e.EncryptedB64 == "") || len(e.EncryptedB64) > 128<<10 || len(e.Scope) > 4096 {
 			return fmt.Errorf("vault: invalid credential index entry")
 		}
 		if _, duplicate := v.entries[e.Alias]; duplicate {

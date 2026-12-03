@@ -2,7 +2,7 @@
 param(
     [string]$GoPath = "",
     [string]$OutputDir = "",
-    [string]$Version = "6.0.0",
+    [string]$Version = "6.0.0-dev",
     [switch]$SkipFrontend
 )
 $ErrorActionPreference = "Stop"
@@ -51,7 +51,10 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'web\dist\index.html'))) {
         throw "Compiled dashboard missing; build frontend before embedding." 
     }
-    & $GoPath test -count=1 ./...
+    # Package processes otherwise compete for the same finite DLP wall-clock
+    # budgets. Keep packaging deterministic; individual concurrency tests and
+    # the separate workload matrix retain their actual concurrent requests.
+    & $GoPath test -p 1 -count=1 ./...
     if ($LASTEXITCODE -ne 0) { throw "Backend tests failed; artifact not rebuilt." }
     & $GoPath vet ./...
     if ($LASTEXITCODE -ne 0) { throw "Backend vet failed; artifact not rebuilt." }
@@ -60,7 +63,7 @@ try {
     & $GoPath build -trimpath -ldflags "-s -w -X main.version=$Version -X main.sourceCommit=$source" -o $exe ./cmd/aegis
     if ($LASTEXITCODE -ne 0) { throw "Go build failed." }
     $binaryVersion = & $exe version
-    if ($LASTEXITCODE -ne 0 -or $binaryVersion -notlike "*source=$source*") { throw "Built version does not match manifest source." }
+    if ($LASTEXITCODE -ne 0 -or $binaryVersion.Trim() -ne "AegisMCP $Version source=$source") { throw "Built version does not match manifest source and version." }
     $moduleRows = @(& $GoPath list -m -f '{{.Path}}|{{.Version}}|{{.Indirect}}' all)
     if ($LASTEXITCODE -ne 0) { throw "Dependency inventory failed." }
     $modules = @($moduleRows | ForEach-Object {
@@ -100,13 +103,33 @@ try {
         binary_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         source_inventory_sha256=(Get-FileHash -LiteralPath (Join-Path $OutputDir 'source-files.sha256') -Algorithm SHA256).Hash.ToLowerInvariant()
         frontend_rebuilt=(-not $SkipFrontend.IsPresent); backend_tests='PASS'; backend_vet='PASS'
-        release_status='READY'; release_note='All 15 formal security invariants, unit tests, and acceptance gates passed.'
+        release_status='DEVELOPMENT_BUILD'; release_note='Build, tests and vet passed. Complete mediation, isolation, research and release security gates require independent verification.'
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDir 'release-manifest.json') -Encoding UTF8
-    @('aegis.exe','release-manifest.json','dependency-inventory.json','sbom.spdx.json','frontend-package-lock.json','source-files.sha256') | ForEach-Object {
+    @(
+        '# AegisMCP development candidate',
+        '',
+        "Version: $Version",
+        "Source: $source",
+        '',
+        'Classification: DEVELOPMENT_BUILD. This package is not a production-release certification.',
+        '',
+        'Installation: retain the source checkout and run scripts/Start-Aegis.ps1 -Mode broker after this build. Use scripts/Stop-Aegis.ps1 with the same DataDir for shutdown. No administrator account or Docker is required for Broker mode.',
+        '',
+        'The startup script validates the selected configuration, authenticates management and performs MCP initialization/discovery. Generate client JSON using aegis mcp config --config <selected-file>; preserve existing IDE entries. Keep role tokens and vault state private.',
+        '',
+        'Protection: only operations routed through the gateway are mediated. DPAPI protects at rest within the Windows user boundary. Job Objects supervise processes but do not provide native network filtering. Enforce activation is unavailable; no transparent TLS interception is supported.',
+        '',
+        'Limits: finite DLP/admission/content budgets can deny legitimate load; partial-secret and arbitrary cross-request fragment tracking are not guaranteed. Pending approvals are ephemeral. Unknown external writes must not be automatically retried.',
+        '',
+        'Verification: this build script runs ordinary backend/frontend checks. Browser, fuzz, race, workload, secret scanning, IDE interaction and release acceptance require separate evidence. Consult docs/V7_ENGINEERING_REPORT.md and docs/RELEASE_READINESS.md in the source checkout.',
+        '',
+        'Inventory: SPDX describes Go modules only, with NOASSERTION license fields. The frontend lockfile is included separately. No signed release or independent reproducible-build attestation is claimed.'
+    ) | Set-Content -LiteralPath (Join-Path $OutputDir 'RELEASE_NOTES.md') -Encoding UTF8
+    @('aegis.exe','release-manifest.json','dependency-inventory.json','sbom.spdx.json','frontend-package-lock.json','source-files.sha256','RELEASE_NOTES.md') | ForEach-Object {
         '{0}  {1}' -f (Get-FileHash -LiteralPath (Join-Path $OutputDir $_) -Algorithm SHA256).Hash.ToLowerInvariant(), $_
     } | Set-Content -LiteralPath (Join-Path $OutputDir 'CHECKSUMS.sha256') -Encoding ASCII
     Write-Host "[Build] $binaryVersion"
-    Write-Host "[Build] Artifacts: $OutputDir; release status: READY."
+    Write-Host "[Build] Artifacts: $OutputDir; release status: DEVELOPMENT_BUILD."
 } finally {
     Pop-Location
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name,$savedEnvironment[$name],'Process') }

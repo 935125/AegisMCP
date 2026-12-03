@@ -32,6 +32,7 @@ type Config struct {
 	LogLevel        string        `yaml:"log_level"`
 	MaxPayloadBytes int64         `yaml:"max_payload_bytes"`
 	DataDir         string        `yaml:"data_dir"`
+	WorkspaceID     string        `yaml:"workspace_id"`
 	Demo            DemoConfig    `yaml:"demo"`
 }
 
@@ -55,6 +56,7 @@ func Defaults() *Config {
 		LogLevel:        "info",
 		MaxPayloadBytes: 1 * 1024 * 1024, // 1 MiB
 		DataDir:         dataDir,
+		WorkspaceID:     "workspace-default",
 		Demo: DemoConfig{
 			Enabled: false,
 			Label:   "[SYNTHETIC DEMO DATA]",
@@ -88,7 +90,13 @@ func Load(path string) (*Config, error) {
 
 // Validate rejects settings that would misrepresent the active trust boundary.
 func (c *Config) Validate() error {
-	if c == nil || c.Version != 1 {
+	if c == nil {
+		return fmt.Errorf("config: configuration unavailable")
+	}
+	if c.WorkspaceID == "" || len(c.WorkspaceID) > 256 || strings.ContainsAny(c.WorkspaceID, "\x00\r\n") {
+		return fmt.Errorf("config: valid workspace identity required")
+	}
+	if c.Version != 1 {
 		return fmt.Errorf("config: unsupported version")
 	}
 	switch c.Mode {

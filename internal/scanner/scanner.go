@@ -35,6 +35,9 @@ type ScanResult struct {
 // ---- Known Credential Patterns --------------------------------------------
 
 var knownPatterns = []*regexp.Regexp{
+	// Aegis-owned reserved canary format. Registered exact matching still takes
+	// precedence; unregistered canary markers must not rely on entropy alone.
+	regexp.MustCompile(`aegis_canary_[0-9a-f]{32}`),
 	// GitHub personal access tokens (classic)
 	regexp.MustCompile(`ghp_[A-Za-z0-9]{36}`),
 	// GitHub fine-grained PATs
@@ -61,6 +64,39 @@ var knownPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----`),
 	// Bearer authorization header values
 	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}`),
+}
+
+// A regexp with no literal prefix scans every byte using the RE2 state
+// machine. Use necessary literals as cheap prefilters; the original regexp
+// remains the authority and still runs for every possible matching input.
+var knownPatternPrefixes = func() []string {
+	prefixes := make([]string, len(knownPatterns))
+	for i, pattern := range knownPatterns {
+		prefixes[i], _ = pattern.LiteralPrefix()
+	}
+	return prefixes
+}()
+
+func mayMatchKnownPattern(index int, payload string) bool {
+	if prefix := knownPatternPrefixes[index]; prefix != "" {
+		return strings.Contains(payload, prefix)
+	}
+	switch knownPatterns[index].String() {
+	case `(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}`:
+		return strings.Contains(payload, "sk_") || strings.Contains(payload, "rk_")
+	case `(?i)bearer\s+[A-Za-z0-9\-._~+/]{20,}`:
+		// EqualFold preserves the regexp's Unicode simple-fold semantics without
+		// allocating a lowercased copy of each large document.
+		for i := 0; i+len("bearer") <= len(payload); i++ {
+			if (payload[i] == 'b' || payload[i] == 'B') && strings.EqualFold(payload[i:i+len("bearer")], "bearer") {
+				return true
+			}
+		}
+		return false
+	default:
+		// A new expression without a known prefilter always gets full inspection.
+		return true
+	}
 }
 
 // ---- Benign Patterns (suppress false positives) ---------------------------

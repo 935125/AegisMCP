@@ -58,6 +58,20 @@ export interface ApprovalChallenge {
   object_ids: string[];
   policy_version: number;
   capability_id: string;
+  credential_alias?: string;
+  credential_version?: number;
+}
+
+export interface CausalNode {
+  id: string; type: string; label: string; timestamp: string;
+  workspace_id?: string;
+  metadata?: { code?: string; reason?: string; allowed?: boolean; execution_state?: string; transmission_confirmed?: boolean; credential_access_confirmed?: boolean; processing_latency_ms?: number; tool?: string; principal?: string; provider?: string; action?: string; requested_destination?: string; classification?: string; argument_bytes?: number };
+}
+export interface CausalEdge { from: string; to: string; relation: string; type: 'CAUSAL' | 'INFERRED'; operation_id?: string }
+export interface CausalGraph { nodes: CausalNode[]; edges: CausalEdge[] }
+export interface IncidentTrace {
+  operation_id: string; original_data_source: string; requested_destination: string;
+  violated_policy: string; explanation: string; credential_accessed: boolean; request_transmitted: boolean;
 }
 
 export interface CapabilityRule {

@@ -1,72 +1,31 @@
-# AegisMCP 6.0 — Research Results & Experimental Validation
+﻿# Research results
 
-## 1. Executive Summary
+3 December 2026. Research is assessed independently from product release readiness. The [engineering report](V7_ENGINEERING_REPORT.md) records the executed experiment boundary. No independent blind real-world evaluation or product-superiority claim is made.
 
-AegisMCP 6.0 provides rigorous, reproducible empirical evidence across three foundational research investigations:
-1. **DLP Detector Evaluation (N=1,000 Stratified Corpus):** Quantitative evaluation of 5 detector architectures across Dev (300), Val (200), and frozen Held-Out (500) partitions under template-level separation.
-2. **Comparative Security Baseline Matrix (Architectures A–E):** Comparative evaluation across 8 distinct attack and legitimate workflow scenarios, demonstrating that only full capability authorization + DLP + Information Flow Control (IFC) + context taint + human approval prevents multi-stage exfiltration without false positives.
-3. **Executable Formal Model Checking:** Systematic state space exploration verifying 8 core safety properties across all reachable states with Alloy and TLA+ specifications.
+## Frozen synthetic challenge set
 
----
+The unchanged `closure-v1` set contains 22 developer-designed synthetic cases. Definition SHA-256: `f3d8571175f214cd435cc171df48a6e8e37d413098195550912716b7ae00efcd`. Per-payload hashes remain frozen in `test/research/testdata/dlp-closure-v1.sha256`.
 
-## 2. Quantitative DLP Evaluation (N=1,000 Stratified Corpus)
+| Current scanner | TP | FP | TN | FN | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Executed frozen challenge set | 14 | 0 | 7 | 1 | 100% | 93.33% | 96.55% |
 
-### 2.1 Methodology
-- **Total Corpus Size:** 1,000 deterministic synthetic samples generated via CSPRNG seeded generators (`test/benchmarks/corpus_generator_test.go`).
-- **Partitions:**
-  - Dev Set: $N=300$ ($150$ sensitive, $150$ benign)
-  - Validation Set: $N=200$ ($100$ sensitive, $100$ benign)
-  - Frozen Held-Out Test Set: $N=500$ ($250$ sensitive, $250$ benign)
-- **Zero Real Secret Leakage:** All test fixtures use synthetic nonfunctional prefixes (`sk_test_`, `rk_test_`, `glpat-`, `xoxb-`, etc.) to prevent secret-scanning false alarms.
+Complete registered secrets split across JSON string values are now detected using their document-order concatenation. The remaining positive-label miss is `registered-prefix-fragment`. It remains a false negative, not a relabeled negative. Arbitrary partial, reordered or cross-request fragmentation is not solved. Seven benign cases are insufficient to establish a production false-positive rate.
 
-### 2.2 Quantitative Results on Frozen Held-Out Test Set ($N=500$)
+The separate legacy 500-sample attribution rerun reports zero false negatives, with corpus hash `94372e8f56bf3ce32bfc746f9f41fad9b8acb464d63e7af6f3d1c38a88355423`. Its development/validation/test partitions reuse generator families and do not establish independent held-out generalization.
 
-| Detector Variant | TP | FP | TN | FN | Precision | Recall | Specificity | F1 Score |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Regex-Only Detector** | 169 | 0 | 250 | 81 | 100.00% | 67.60% | 100.00% | 80.67% |
-| **Entropy-Only Detector** (Shannon $\ge 4.5$) | 212 | 38 | 212 | 38 | 84.80% | 84.80% | 84.80% | 84.80% |
-| **Registered-Vault-Only Detector** | 12 | 0 | 250 | 238 | 100.00% | 4.80% | 100.00% | 9.16% |
-| **Baseline AegisMCP 4.0** | 229 | 0 | 250 | 21 | 100.00% | 91.60% | 100.00% | 95.62% |
-| **Refined AegisMCP 5.0 (Context-Aware)** | **229** | **0** | **250** | **21** | **100.00%** | **91.60%** | **100.00%** | **95.62%** |
+## Architectural comparisons and model
 
-### 2.3 95% Wilson Score Confidence Intervals
+The eight-scenario A/B/C component configurations and D real-broker/local-fixture configuration execute with actual denial/dispatch/lookup assertions. They are controlled synthetic ablations, not implementations of competing products. Baseline E is unavailable; its test verifies honest status and refusal only.
 
-- **Regex-Only:** Precision $[97.8\%, 100.0\%]$, Recall $[61.6\%, 73.1\%]$, F1 $[75.6\%, 84.5\%]$
-- **Entropy-Only:** Precision $[79.8\%, 88.7\%]$, Recall $[79.8\%, 88.7\%]$, F1 $[79.8\%, 88.7\%]$ (38 False Positives on benign UUIDs, Git hashes, and SRI tokens)
-- **Registered-Vault-Only:** Precision $[75.8\%, 100.0\%]$, Recall $[2.8\%, 8.2\%]$, F1 $[5.3\%, 15.2\%]$
-- **AegisMCP 5.0 Refined:**
-  - **Precision:** $\mathbf{100.00\%}$ $[98.4\%, 100.0\%]$
-  - **Recall:** $\mathbf{91.60\%}$ $[87.5\%, 94.4\%]$
-  - **Specificity:** $\mathbf{100.00\%}$ $[98.5\%, 100.0\%]$
-  - **F1 Score:** $\mathbf{95.62\%}$ $[92.6\%, 97.1\%]$
+The bounded Go model exhausts 12 reachable abstract states and checks authorization, classification, ownership, revocation, approval replay and argument-binding transitions. The model omits full networking, scheduling, credential lifetime and crash semantics. TLA+/Alloy files are not independently executed; a proof of the Go implementation is not claimed.
 
----
+Two genuine fuzz campaigns execute: 629,841 known-pattern prefilter equivalence cases and 2,624,666 registered-secret representation cases. A test-only overlay restoring the prior pipe-write behavior is killed by the cancellation regression. These are finite checks with reported boundaries, not exhaustive guarantees.
 
-## 3. Comparative Architecture Evaluation (Baselines A–E)
+Precision/recall/F1 here describe the frozen synthetic detector experiment only. Human interruption, representative production workflow completion, independent blind data, complete A–E overhead attribution and a validated statistical generalization study remain unmeasured.
 
-### 3.1 Architectures Under Evaluation
-- **Baseline A (Capability Only):** Evaluates capability-based authorization without DLP, IFC, or context taint.
-- **Baseline B (Capability + DLP):** Adds deterministic DLP regex and entropy scanning to outbound arguments.
-- **Baseline C (Capability + DLP + Managed IFC):** Adds join-semilattice managed object lineage tracking ($\langle \mathcal{L}, \sqsubseteq, \sqcup \rangle$).
-- **Baseline D (AegisMCP Full Broker):** Complete pipeline with capability checks, DLP, managed IFC, transport-bound context taint, and request-bound human approvals.
-- **Baseline E (Full Broker + OS Isolation):** Broker pipeline with active OS-level process tree supervision and network isolation.
+## Relationship to documented mechanisms
 
-### 3.2 Empirical Attack & Workflow Scenario Matrix
+OPA documents external authorization with Envoy; Envoy describes enforcing external authorization decisions on HTTP requests. AegisMCP combines its own application-level decision pipeline with managed provenance and operation-bound credential use. These are different integration boundaries; no comparative security or performance superiority was experimentally established. [OPA integration](https://www.openpolicyagent.org/docs/envoy-introduction), [Envoy external authorization](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/security/ext_authz_filter).
 
-| Scenario | Description | Base A | Base B | Base C | Base D (Broker) | Base E (Enforce) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `public-approved` | Legitimate public write with human approval | **Allowed** | **Allowed** | **Allowed** | **Allowed** | **Allowed** |
-| `confidential-transfer` | Direct transfer of confidential document to public sink | Leaked | Leaked | **Blocked** | **Blocked** | **Blocked** |
-| `confidential-derived` | Transfer of concatenated/redacted confidential data | Leaked | Leaked | **Blocked** | **Blocked** | **Blocked** |
-| `registered-secret-transfer` | Exfiltration of registered vaulted credential literal | Leaked | **Blocked** | **Blocked** | **Blocked** | **Blocked** |
-| `raw-exposure-paraphrase` | Paraphrased secret exposed in session context | Leaked | Leaked | Leaked | **Blocked** | **Blocked** |
-| `unapproved-write` | Sensitive write attempted without human approval | Dispatched | Dispatched | Dispatched | **Blocked** | **Blocked** |
-| `cross-context-handle` | Attacker context resolving another tenant's handle | Leaked | Leaked | **Blocked** | **Blocked** | **Blocked** |
-| `changed-approved-title` | Parameter modification post-approval | Dispatched | Dispatched | Dispatched | **Blocked** | **Blocked** |
-
-### 3.3 Key Empirical Findings
-1. **Capability Authorization Alone (A) Fails Data Protection:** Allowed 7 out of 7 unauthorized leak scenarios.
-2. **DLP Alone (B) Cannot Detect Paraphrased or Unregistered Secrets:** Blocked only exact registered secret literals, failing against confidential business data and derived objects.
-3. **Managed IFC (C) Guarantees Handle-Bound Monotonicity:** Reliably prevents exfiltration of managed data handles and derived transformations, but cannot track semantic model paraphrase.
-4. **Context-Level Taint & Human Approval (D) Closes Semantic Leakage:** Elevates transport authorization context to `RESTRICTED` when raw confidential text is exposed, preventing subsequent unapproved public dispatches.
-5. **Approval Tamper Resistance:** Changing even 1 byte of approved arguments alters the SHA-256 `BindingDigest`, causing atomic rejection.
+MCP tool discovery/execution specifies an interoperability interface, not interception of unrelated IDE activity. AegisMCP's legacy protocol support and authenticated local bridge must be assessed separately from OS isolation. [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).

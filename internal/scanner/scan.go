@@ -88,11 +88,17 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 		}
 		return sensitive(DetectionRegisteredSecret, "Payload contains a value matching a registered vault secret.")
 	}
-	for _, pattern := range knownPatterns {
+	for index, pattern := range knownPatterns {
 		if !state.charge(len(payload)) {
 			return unknown("DLP inspection budget exceeded; payload rejected.")
 		}
-		if pattern.MatchString(payload) {
+		if mayMatchKnownPattern(index, payload) {
+			if !state.charge(len(payload)) {
+				return unknown("DLP inspection budget exceeded; payload rejected.")
+			}
+			if !pattern.MatchString(payload) {
+				continue
+			}
 			return sensitive(DetectionKnownPattern, "Payload matches a known credential signature.")
 		}
 	}
@@ -125,6 +131,10 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 	if json.Valid([]byte(payload)) {
 		decoder := json.NewDecoder(strings.NewReader(payload))
 		nesting := 0
+		type container struct{ object, key bool }
+		var containers []container
+		var values strings.Builder
+		stringValues := 0
 		for {
 			if !state.charge(1) {
 				return unknown("DLP JSON inspection budget exceeded.")
@@ -138,8 +148,13 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 			}
 			if delimiter, ok := token.(json.Delim); ok {
 				if delimiter == '{' || delimiter == '[' {
+					if len(containers) > 0 && containers[len(containers)-1].object {
+						containers[len(containers)-1].key = true
+					}
+					containers = append(containers, container{object: delimiter == '{', key: delimiter == '{'})
 					nesting++
 				} else {
+					containers = containers[:len(containers)-1]
 					nesting--
 				}
 				if nesting > 32 {
@@ -147,9 +162,33 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 				}
 			}
 			if text, ok := token.(string); ok {
+				isKey := len(containers) > 0 && containers[len(containers)-1].object && containers[len(containers)-1].key
+				if !isKey {
+					values.WriteString(text)
+					stringValues++
+				}
+				if len(containers) > 0 && containers[len(containers)-1].object {
+					containers[len(containers)-1].key = !isKey
+				}
 				if result := s.scanDecoded(text, depth, state); result.Blocked {
 					return result
 				}
+			} else if _, delimiter := token.(json.Delim); !delimiter && len(containers) > 0 && containers[len(containers)-1].object {
+				containers[len(containers)-1].key = true
+			}
+		}
+		// An external consumer can concatenate JSON string values. Inspect their
+		// document-order concatenation for complete registered secrets as well as
+		// each field independently. This is bounded to this payload; it neither
+		// invents semantic lineage nor claims cross-request fragment tracking.
+		if stringValues > 1 {
+			if match, canary, complete := s.registry.matchesRegistered(values.String(), state); !complete {
+				return unknown("DLP structured-value inspection budget exceeded.")
+			} else if match {
+				if canary {
+					return sensitive(DetectionCanarySecret, "Structured values contain a registered canary secret.")
+				}
+				return sensitive(DetectionRegisteredSecret, "Structured values reconstruct a registered vault secret.")
 			}
 		}
 	}
@@ -176,7 +215,13 @@ func (s *Scanner) scanPayload(payload string, depth int, state *scanState) ScanR
 	if !state.charge(len(payload)) {
 		return unknown("DLP token traversal budget exceeded.")
 	}
+	index = 0
 	if !forEachToken(payload, func(candidate string) bool {
+		index++
+		if index%64 == 0 && !state.charge(0) {
+			tokenResult = unknown("DLP decoding deadline exceeded.")
+			return false
+		}
 		tokenResult = s.scanBase64Candidate(candidate, depth, state)
 		return !tokenResult.Blocked
 	}) {
@@ -200,11 +245,14 @@ func (s *Scanner) scanDecoded(decoded string, depth int, state *scanState) ScanR
 }
 
 func (s *Scanner) scanBase64Candidate(candidate string, depth int, state *scanState) ScanResult {
-	if !state.charge(len(candidate)) {
-		return unknown("DLP decoding traversal budget exceeded.")
-	}
+	// The enclosing traversal charges all candidate bytes and checks its
+	// deadline every 64 tokens. Short/completed candidates need no decoder work
+	// or per-token clock syscall; unique candidates retain their full budgets.
 	if len(candidate) < 8 || state.checked[candidate]&checkedBase64 != 0 {
 		return ScanResult{}
+	}
+	if !state.charge(len(candidate)) {
+		return unknown("DLP decoding traversal budget exceeded.")
 	}
 	if isBenign(candidate) || strings.ContainsAny(candidate, " \r\n\t{}[]\"\\:%") {
 		state.remember(candidate, checkedBase64)

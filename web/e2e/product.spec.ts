@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test';
-import { spawn, ChildProcess } from 'node:child_process';
+import { spawn, execFileSync, ChildProcess } from 'node:child_process';
 import { mkdtemp, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createServer } from 'node:net';
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -14,7 +14,7 @@ let baseURL: string;
 let admin: string;
 let stateDir: string;
 let stderr = '';
-const binary = process.env.AEGIS_E2E_BINARY || resolve(existsSync(resolve('../bin/aegis-e2e.exe')) ? '../bin/aegis-e2e.exe' : '../bin/aegis.exe');
+const binary = process.env.AEGIS_E2E_BINARY || resolve('../bin/aegis.exe');
 const screenshots = resolve('../artifacts/verification/screenshots');
 
 async function startService() {
@@ -52,6 +52,10 @@ async function authenticate(page: import('@playwright/test').Page) {
 test.beforeAll(async () => {
   await mkdir(resolve('../artifacts/e2e-runs'), { recursive: true });
   await mkdir(screenshots, { recursive: true });
+  await writeFile(resolve('../artifacts/verification/browser-binary.json'), JSON.stringify({
+    binary, sha256: createHash('sha256').update(await readFile(binary)).digest('hex'),
+    version: execFileSync(binary, ['version'], { windowsHide: true, timeout: 5000 }).toString().trim(),
+  }, null, 2));
   stateDir = await mkdtemp(resolve('../artifacts/e2e-runs/run-'));
   const port = await new Promise<number>(resolve => { const server = createServer(); server.listen(0, '127.0.0.1', () => { const address = server.address() as { port: number }; server.close(() => resolve(address.port)); }); });
   baseURL = `http://127.0.0.1:${port}`;
@@ -79,6 +83,7 @@ test('official MCP client and real dashboard complete the protected synthetic wo
 
   const discovery = await client.listTools();
   expect(discovery.tools.map(tool => tool.name)).toContain('database__query');
+  expect(discovery.tools.map(tool => tool.name)).toContain('aegis_github');
   expect(discovery.tools.map(tool => tool.name)).not.toContain('aegis_approve');
   const publicRead = await tool('aegis_read_document', { resource: 'demo/public-document' });
   expect(publicRead.isError).not.toBe(true);
@@ -101,7 +106,20 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   const transformed = await tool('aegis_transform_document', { handles: [confidential.structuredContent!.handle], operation: 'redact', options: { redact: ['Synthetic'] } });
   expect(transformed.structuredContent?.classification).toBe('confidential');
   expect((await tool('aegis_publish_issue', { handle: transformed.structuredContent!.handle, destination: 'demo/repo' })).isError).toBe(true);
+  await page.getByRole('button', { name: 'Network Inspector', exact: true }).click();
+  await expect(page.getByRole('table', { name: 'Observed destination operations' })).toContainText('DATA_FLOW_DENIED');
+  await expect(page.getByRole('table', { name: 'Observed destination operations' })).toContainText('No confirmed transmission');
+  await page.screenshot({ path: resolve(screenshots, '05-network.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Security Coverage', exact: true }).click();
+  await expect(page.getByRole('table', { name: 'Declared security coverage' })).toContainText('Unavailable');
+  await expect(page.getByRole('table', { name: 'Declared security coverage' })).toContainText('Cooperative');
+  await page.screenshot({ path: resolve(screenshots, '06-coverage.png'), fullPage: true });
+  await page.getByRole('button', { name: 'Security Research', exact: true }).click();
+  await expect(page.getByRole('status')).toContainText('No measured research results are loaded');
   await page.getByRole('button', { name: 'Info Flow Graph', exact: true }).click();
+  await expect(page.getByRole('img', { name: 'Observed causal relationships' })).toBeVisible();
+  await page.getByRole('button', { name: 'Inspect DATA_FLOW_DENIED', exact: true }).first().click();
+  await expect(page.getByLabel('Incident reconstruction')).toContainText('No confirmed transmission');
   await page.getByPlaceholder('Enter opaque handle', { exact: false }).fill(transformed.structuredContent!.handle);
   await page.getByRole('button', { name: 'Trace Lineage', exact: true }).click();
   await expect(page.getByText('Lineage Graph (2 nodes)')).toBeVisible();
@@ -126,6 +144,10 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   for (const label of ['Overview', 'Live Events', 'Credential Vault', 'Worker Isolation', 'Diagnostics & Settings']) {
     await page.getByRole('button', { name: label, exact: true }).click();
     await expect(page.locator('main h1').first()).toBeVisible().catch(async () => { await expect(page.locator('main')).toContainText('AegisMCP'); });
+    if (label === 'Worker Isolation') {
+      await expect(page.getByLabel('Active MCP inventory')).toContainText('aegis_github');
+      await expect(page.getByText('Container isolation specification (not activated)', { exact: true })).toBeVisible();
+    }
   }
   await page.getByRole('button', { name: 'Live Events', exact: true }).click();
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
@@ -149,6 +171,8 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   expect(afterRestart.structuredContent?.taint).toBe('restricted');
   const events = await request.get(baseURL + '/api/v1/events', { headers: { Authorization: 'Bearer ' + admin } });
   expect((await events.json()).count).toBeGreaterThan(10);
+  const persistedGraph = await request.get(baseURL + '/api/v1/graph', { headers: { Authorization: 'Bearer ' + admin } });
+  expect((await persistedGraph.json()).nodes.length).toBeGreaterThan(10);
   await page.reload();
   await expect(page.getByRole('alert')).toContainText('Authentication required');
   await authenticate(page);

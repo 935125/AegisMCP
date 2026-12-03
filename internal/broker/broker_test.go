@@ -30,9 +30,17 @@ type fixtureProvider struct {
 	audit    *telemetry.Store
 	response json.RawMessage
 	err      error
+	origin   string
 }
 
 func (*fixtureProvider) Name() string { return "fixture" }
+func (p *fixtureProvider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	origin := p.origin
+	if origin == "" {
+		origin = "mock://fixture"
+	}
+	return broker.OperationDescriptor{Origin: origin, Path: resource, Scope: action, Method: "CALL"}, nil
+}
 func (*fixtureProvider) ValidateRequest(action, resource string, args json.RawMessage) error {
 	if action != "issue.create" || !strings.HasPrefix(resource, "demo/") {
 		return fmt.Errorf("invalid fixture operation")
@@ -98,6 +106,9 @@ func setup(t *testing.T, requiresApproval bool) *harness {
 	b.RegisterProvider(p)
 	b.SetAuditStore(audit)
 	req := broker.ExecuteRequest{Principal: ac.Principal.ID, ContextID: ac.ID, Tool: "fixture.publish", Provider: "fixture", Action: "issue.create", Resource: "demo/test", Args: json.RawMessage(`{"title":"Synthetic fixture","body":"public fixture body"}`), CredentialAlias: "fixture-credential", ObjectHandles: []string{object.ID}}
+	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://fixture", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 	return &harness{b, pol, prov, appr, v, audit, p, identity.WithAuthContext(context.Background(), ac), ac, req, object}
 }
 func (h *harness) approve(t *testing.T) string {
@@ -106,7 +117,13 @@ func (h *harness) approve(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := h.appr.Create(h.req.Principal, h.req.ContextID, h.req.Tool, h.req.Provider, h.req.Action, h.req.Resource, json.RawMessage(canon), h.req.ObjectHandles, []string{h.object.ContentHash}, 1, "fixture-write", h.req.CredentialAlias)
+	version, err := h.b.CredentialVersion(h.req.CredentialAlias, h.req.Provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := h.appr.CreateBound(approval.BindingInputs{Principal: h.req.Principal, ContextID: h.req.ContextID, Tool: h.req.Tool, Provider: h.req.Provider, Action: h.req.Action, Resource: h.req.Resource,
+		CanonArgs: canon, ObjectIDs: h.req.ObjectHandles, ObjectHashes: []string{h.object.ContentHash}, PolicyVersion: 1, CapabilityID: "fixture-write", CredentialAlias: h.req.CredentialAlias, CredentialVersion: version,
+		WorkspaceID: h.ac.WorkspaceID, DestinationOrigin: "mock://fixture", CredentialScope: h.req.Action})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,9 +238,15 @@ func TestSensitiveProviderErrorsAndResponsesAreWithheld(t *testing.T) {
 			case "escaped-response":
 				h.p.response = json.RawMessage(`{"value":"\u004dOCK_FIXTURE_CREDENTIAL_NOT_REAL"}`)
 			}
-			_, err := h.b.Execute(h.ctx, &h.req)
+			result, err := h.b.Execute(h.ctx, &h.req)
 			if err == nil {
 				t.Fatal("sensitive provider output accepted")
+			}
+			if result == nil || result.Receipt == nil || !result.Receipt.CredentialUsed || len(result.Data) != 0 {
+				t.Fatal("actual credential acquisition missing from nonsecret failure receipt")
+			}
+			if kind == "error" && (result.Receipt.Outcome != "INDETERMINATE" || result.Receipt.TransmissionConfirmed) {
+				t.Fatal("unknown provider outcome misrepresented as confirmed transmission")
 			}
 			if strings.Contains(err.Error(), mockCredential) {
 				t.Fatal("credential leaked in error")
@@ -257,6 +280,26 @@ func TestPolicyChangeInvalidatesApprovalBeforeCredentialAccess(t *testing.T) {
 	h.assertBlocked(t, h.ctx, &h.req)
 }
 
+func TestCredentialRotationAndRecreationInvalidateApproval(t *testing.T) {
+	for _, change := range []string{"rotate", "revoke", "recreate"} {
+		t.Run(change, func(t *testing.T) {
+			h := setup(t, true)
+			h.req.ChallengeID = h.approve(t)
+			if change != "rotate" {
+				if err := h.v.Remove(h.req.CredentialAlias); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if change != "revoke" {
+				if err := h.v.Set(h.req.CredentialAlias, h.req.Provider, h.req.Action, "MOCK_ROTATED_FIXTURE_NEVER_REAL"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.assertBlocked(t, h.ctx, &h.req)
+		})
+	}
+}
+
 func TestHumanApprovalCannotOverrideMandatoryFlowProhibition(t *testing.T) {
 	h := setup(t, true)
 	object, err := h.prov.Register(h.ac.ID, identity.ClassConfidential, "synthetic fixture", nil, []byte("public fixture body"), time.Hour, 1)
@@ -275,10 +318,11 @@ func TestDestinationCanonicalization(t *testing.T) {
 		expected string
 		wantErr  bool
 	}{
-		{"https://api.github.com:443/repos//demo/../test", "https://api.github.com/repos/test", false},
-		{"http://API.GITHUB.COM:80/path/./sub", "http://api.github.com/path/sub", false},
-		{"api.github.com/v1/resource", "https://api.github.com/v1/resource", false},
-		{"https://example.com:8443/api", "https://example.com:8443/api", false},
+		{"https://API.GITHUB.COM.:443/repos/demo/test", "https://api.github.com/repos/demo/test", false},
+		{"https://api.github.com:443/repos//demo/../test", "", true},
+		{"http://API.GITHUB.COM:80/path/./sub", "", true},
+		{"api.github.com/v1/resource", "", true},
+		{"https://example.com:8443/api", "", true},
 		{"ftp://example.com/file", "", true},
 		{"", "", true},
 	}

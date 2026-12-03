@@ -12,18 +12,16 @@ package github
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/url"
 	"strings"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/broker"
+	"github.com/intern_ali/aegismcp/internal/destination"
 )
 
 const (
@@ -41,99 +39,29 @@ type ssrfSafeDialer struct {
 
 func (d *ssrfSafeDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("github dialer: invalid addr %q: %w", addr, err)
-	}
-	if host != "api.github.com" || port != "443" {
-		return nil, fmt.Errorf("github dialer: unapproved origin")
-	}
-	// Resolve hostname to validate the IP before dialing (pin to prevent TOCTOU).
-	resolve := d.resolve
-	if resolve == nil {
-		resolve = net.DefaultResolver.LookupHost
-	}
-	ips, err := resolve(ctx, host)
-	if err != nil {
-		return nil, fmt.Errorf("github dialer: DNS resolution failed for %q: %w", host, err)
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("github dialer: no destination addresses")
-	}
-	for _, ipStr := range ips {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			return nil, fmt.Errorf("github dialer: invalid destination address")
-		}
-		if isBlockedIP(ip) {
-			return nil, fmt.Errorf("github dialer: destination IP %s is blocked (SSRF protection)", ip)
-		}
+	if err != nil || host != "api.github.com" || port != "443" {
+		return nil, fmt.Errorf("github: unapproved dial origin")
 	}
 	dial := d.dial
 	if dial == nil {
 		if d.base == nil {
-			return nil, fmt.Errorf("github dialer: unavailable connection dialer")
+			return nil, fmt.Errorf("github: connection dialer unavailable")
 		}
 		dial = d.base.DialContext
 	}
-	return dial(ctx, network, net.JoinHostPort(ips[0], port))
+	return (destination.Dialer{Resolve: d.resolve, Connect: dial}).DialContext(ctx, network, addr)
 }
 
 func isBlockedIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() {
-		return true
-	}
-	privateRanges := []string{
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"127.0.0.0/8",
-		"::1/128",
-		"169.254.0.0/16", // link-local
-		"fc00::/7",       // IPv6 ULA
-		"100.64.0.0/10",  // shared address space
-		"0.0.0.0/8",
-		"192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15",
-		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-		"fe80::/10", "2001:db8::/32", "2002::/16", "2001::/23",
-		"64:ff9b::/96", "64:ff9b:1::/48", "100::/64",
-	}
-	for _, cidr := range privateRanges {
-		network := netip.MustParsePrefix(cidr)
-		if network.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return destination.RestrictedIP(ip)
 }
 
 // newSSRFSafeClient creates an HTTP client with the SSRF-safe dialer and
 // no automatic redirect following for credential-bearing requests.
 func newSSRFSafeClient() *http.Client {
-	transport := &http.Transport{
-		Proxy:           nil, // credential-bearing requests never inherit environment proxies
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		DialContext: (&ssrfSafeDialer{base: &net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}}).DialContext,
-		TLSHandshakeTimeout:    10 * time.Second,
-		ForceAttemptHTTP2:      true,
-		ResponseHeaderTimeout:  10 * time.Second,
-		MaxResponseHeaderBytes: 32 << 10,
-	}
-	return &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Second,
-		// Disable automatic redirects for credential-bearing requests.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return fmt.Errorf("github: redirect rejected (credential-bearing requests must not auto-redirect)")
-		},
-	}
+	client := destination.Client()
+	client.Transport.(*http.Transport).DialContext = (&ssrfSafeDialer{base: &net.Dialer{Timeout: 10 * time.Second}}).DialContext
+	return client
 }
 
 // Provider implements broker.Provider for GitHub operations.
@@ -148,6 +76,30 @@ func New() *Provider {
 
 // Name returns the provider identifier.
 func (p *Provider) Name() string { return "github" }
+
+func (p *Provider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	owner, repo, err := validateResource(resource)
+	if err != nil {
+		return broker.OperationDescriptor{}, err
+	}
+	path := "/repos/" + owner + "/" + repo
+	method := "GET"
+	switch action {
+	case "repository.read":
+	case "issue.list":
+		path += "/issues?per_page=50"
+	case "pull_request.list":
+		path += "/pulls?per_page=50"
+	case "repository.inspect":
+		path += "/readme"
+	case "issue.create":
+		path += "/issues"
+		method = "POST"
+	default:
+		return broker.OperationDescriptor{}, fmt.Errorf("github: unsupported operation")
+	}
+	return broker.OperationDescriptor{Origin: apiBase, Path: path, Scope: action, Method: method, ReadOnly: method == "GET"}, nil
+}
 
 func (p *Provider) ValidateRequest(action, resource string, args json.RawMessage) error {
 	if _, _, err := validateResource(resource); err != nil {
@@ -354,10 +306,11 @@ func (p *Provider) createIssue(ctx context.Context, resource string, args json.R
 }
 
 func (p *Provider) doRequest(ctx context.Context, method, requestURL string, body []byte, credential string) (json.RawMessage, error) {
-	parsed, err := url.Parse(requestURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host != "api.github.com" || parsed.User != nil || parsed.Fragment != "" {
+	target, err := destination.Parse(requestURL)
+	if err != nil || target.Origin != apiBase {
 		return nil, fmt.Errorf("github: unapproved request origin")
 	}
+	requestURL = target.URL
 	if method != http.MethodGet && method != http.MethodPost {
 		return nil, fmt.Errorf("github: unsupported method")
 	}
@@ -373,7 +326,7 @@ func (p *Provider) doRequest(ctx context.Context, method, requestURL string, bod
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", apiVersion)
-	req.Header.Set("User-Agent", "AegisMCP/2.0")
+	req.Header.Set("User-Agent", "AegisMCP/6.0")
 	if credential != "" {
 		req.Header.Set("Authorization", "Bearer "+credential)
 	}

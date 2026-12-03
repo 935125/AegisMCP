@@ -31,6 +31,7 @@ const (
 
 // Challenge is a request-bound approval challenge.
 type Challenge struct {
+	retainedBytes int
 	ID            string     `json:"id"`
 	Nonce         string     `json:"nonce"`
 	BindingDigest string     `json:"binding_digest"` // SHA-256 hex of canonical binding
@@ -41,46 +42,57 @@ type Challenge struct {
 	DeniedAt      *time.Time `json:"denied_at,omitempty"`
 
 	// Displayable fields for the human reviewing the approval.
-	Principal       string   `json:"principal"`
-	ContextID       string   `json:"context_id"`
-	Tool            string   `json:"tool"`
-	Provider        string   `json:"provider"`
-	Action          string   `json:"action"`
-	Resource        string   `json:"resource"`
-	CanonArgs       string   `json:"canon_args"`    // canonical JSON of approved arguments
-	ObjectIDs       []string `json:"object_ids"`    // provenance handle references
-	ObjectHashes    []string `json:"object_hashes"` // content hash references
-	PolicyVersion   int      `json:"policy_version"`
-	CapabilityID    string   `json:"capability_id"`
-	CredentialAlias string   `json:"credential_alias,omitempty"`
+	Principal         string   `json:"principal"`
+	ContextID         string   `json:"context_id"`
+	Tool              string   `json:"tool"`
+	Provider          string   `json:"provider"`
+	Action            string   `json:"action"`
+	Resource          string   `json:"resource"`
+	CanonArgs         string   `json:"canon_args"`    // canonical JSON of approved arguments
+	ObjectIDs         []string `json:"object_ids"`    // provenance handle references
+	ObjectHashes      []string `json:"object_hashes"` // content hash references
+	PolicyVersion     int      `json:"policy_version"`
+	CapabilityID      string   `json:"capability_id"`
+	CredentialAlias   string   `json:"credential_alias,omitempty"`
+	CredentialVersion uint64   `json:"credential_version,omitempty"`
+	WorkspaceID       string   `json:"workspace_id,omitempty"`
+	DestinationOrigin string   `json:"destination_origin,omitempty"`
+	CredentialScope   string   `json:"credential_scope,omitempty"`
 }
 
 // BindingInputs is the canonically ordered struct hashed into the challenge digest.
 type BindingInputs struct {
-	Principal       string   `json:"principal"`
-	ContextID       string   `json:"context_id"`
-	Tool            string   `json:"tool"`
-	Provider        string   `json:"provider"`
-	Action          string   `json:"action"`
-	Resource        string   `json:"resource"`
-	CanonArgs       string   `json:"canon_args"`
-	ObjectIDs       []string `json:"object_ids"`
-	ObjectHashes    []string `json:"object_hashes"`
-	PolicyVersion   int      `json:"policy_version"`
-	ExpiresAt       string   `json:"expires_at"` // RFC3339
-	Nonce           string   `json:"nonce"`
-	CapabilityID    string   `json:"capability_id"`
-	CredentialAlias string   `json:"credential_alias,omitempty"`
+	Principal         string   `json:"principal"`
+	ContextID         string   `json:"context_id"`
+	Tool              string   `json:"tool"`
+	Provider          string   `json:"provider"`
+	Action            string   `json:"action"`
+	Resource          string   `json:"resource"`
+	CanonArgs         string   `json:"canon_args"`
+	ObjectIDs         []string `json:"object_ids"`
+	ObjectHashes      []string `json:"object_hashes"`
+	PolicyVersion     int      `json:"policy_version"`
+	ExpiresAt         string   `json:"expires_at"` // RFC3339
+	Nonce             string   `json:"nonce"`
+	CapabilityID      string   `json:"capability_id"`
+	CredentialAlias   string   `json:"credential_alias,omitempty"`
+	CredentialVersion uint64   `json:"credential_version,omitempty"`
+	WorkspaceID       string   `json:"workspace_id,omitempty"`
+	DestinationOrigin string   `json:"destination_origin,omitempty"`
+	CredentialScope   string   `json:"credential_scope,omitempty"`
 }
 
 // ---- Engine ----------------------------------------------------------------
 
 // Engine manages the lifecycle of approval challenges.
 type Engine struct {
-	mu         sync.Mutex
-	challenges map[string]*Challenge
-	ttl        time.Duration
+	mu            sync.Mutex
+	challenges    map[string]*Challenge
+	ttl           time.Duration
+	retainedBytes int
 }
+
+const maxRetainedApprovalBytes = 128 << 20
 
 // NewEngine creates an approval Engine with the given per-challenge TTL.
 func NewEngine(ttl time.Duration) *Engine {
@@ -102,9 +114,41 @@ func (e *Engine) Create(
 	capabilityID string,
 	credentialAlias ...string,
 ) (*Challenge, error) {
+	return e.create(principal, contextID, tool, provider, action, resource, canonArgs, objectIDs, objectHashes, policyVersion, capabilityID, 0, BindingInputs{}, credentialAlias...)
+}
+
+// CreateBound binds a challenge to the exact current credential version as well
+// as the operation. Legacy Create challenges carry version zero and cannot
+// authorize a versioned broker credential.
+func (e *Engine) CreateBound(b BindingInputs) (*Challenge, error) {
+	return e.create(b.Principal, b.ContextID, b.Tool, b.Provider, b.Action, b.Resource, json.RawMessage(b.CanonArgs), b.ObjectIDs, b.ObjectHashes, b.PolicyVersion, b.CapabilityID, b.CredentialVersion, b, b.CredentialAlias)
+}
+
+func (e *Engine) create(principal, contextID, tool, provider, action, resource string, canonArgs json.RawMessage,
+	objectIDs, objectHashes []string, policyVersion int, capabilityID string, credentialVersion uint64, authority BindingInputs, credentialAlias ...string,
+) (*Challenge, error) {
+	if len(canonArgs) > 1<<20 || len(objectIDs) > 64 {
+		return nil, fmt.Errorf("approval: request exceeds supported bounds")
+	}
+	for _, value := range []string{principal, contextID, tool, provider, action, resource, capabilityID, authority.WorkspaceID, authority.DestinationOrigin, authority.CredentialScope} {
+		if len(value) > 4096 {
+			return nil, fmt.Errorf("approval: metadata exceeds supported bounds")
+		}
+	}
+	for _, value := range append(append([]string{}, objectIDs...), objectHashes...) {
+		if len(value) > 4096 {
+			return nil, fmt.Errorf("approval: lineage metadata exceeds supported bounds")
+		}
+	}
+	if len(credentialAlias) > 1 || len(credentialAlias) == 1 && len(credentialAlias[0]) > 128 {
+		return nil, fmt.Errorf("approval: invalid credential alias")
+	}
 	canonical, err := CanonicalArgs(canonArgs)
 	if err != nil {
 		return nil, err
+	}
+	if len(canonical) > 1<<20 {
+		return nil, fmt.Errorf("approval: canonical arguments exceed supported bounds")
 	}
 	if len(objectIDs) != len(objectHashes) {
 		return nil, fmt.Errorf("approval: every managed object requires a content hash")
@@ -136,20 +180,22 @@ func (e *Engine) Create(
 
 	// Compute canonical binding digest.
 	inputs := BindingInputs{
-		Principal:       principal,
-		ContextID:       contextID,
-		Tool:            tool,
-		Provider:        provider,
-		Action:          action,
-		Resource:        resource,
-		CanonArgs:       canonical,
-		ObjectIDs:       objectIDs,
-		ObjectHashes:    objectHashes,
-		PolicyVersion:   policyVersion,
-		ExpiresAt:       expiresAt.UTC().Format(time.RFC3339Nano),
-		Nonce:           nonce,
-		CapabilityID:    capabilityID,
-		CredentialAlias: alias,
+		Principal:         principal,
+		ContextID:         contextID,
+		Tool:              tool,
+		Provider:          provider,
+		Action:            action,
+		Resource:          resource,
+		CanonArgs:         canonical,
+		ObjectIDs:         objectIDs,
+		ObjectHashes:      objectHashes,
+		PolicyVersion:     policyVersion,
+		ExpiresAt:         expiresAt.UTC().Format(time.RFC3339Nano),
+		Nonce:             nonce,
+		CapabilityID:      capabilityID,
+		CredentialAlias:   alias,
+		CredentialVersion: credentialVersion,
+		WorkspaceID:       authority.WorkspaceID, DestinationOrigin: authority.DestinationOrigin, CredentialScope: authority.CredentialScope,
 	}
 	bindingData, err := json.Marshal(inputs)
 	if err != nil {
@@ -159,39 +205,44 @@ func (e *Engine) Create(
 	bindingHex := hex.EncodeToString(digest[:])
 
 	c := &Challenge{
-		ID:              challengeID,
-		Nonce:           nonce,
-		BindingDigest:   bindingHex,
-		Status:          StatusPending,
-		CreatedAt:       time.Now(),
-		ExpiresAt:       expiresAt,
-		Principal:       principal,
-		ContextID:       contextID,
-		Tool:            tool,
-		Provider:        provider,
-		Action:          action,
-		Resource:        resource,
-		CanonArgs:       canonical,
-		ObjectIDs:       append([]string(nil), objectIDs...),
-		ObjectHashes:    append([]string(nil), objectHashes...),
-		PolicyVersion:   policyVersion,
-		CapabilityID:    capabilityID,
-		CredentialAlias: alias,
+		retainedBytes:     len(bindingData) + 1024,
+		ID:                challengeID,
+		Nonce:             nonce,
+		BindingDigest:     bindingHex,
+		Status:            StatusPending,
+		CreatedAt:         time.Now(),
+		ExpiresAt:         expiresAt,
+		Principal:         principal,
+		ContextID:         contextID,
+		Tool:              tool,
+		Provider:          provider,
+		Action:            action,
+		Resource:          resource,
+		CanonArgs:         canonical,
+		ObjectIDs:         append([]string(nil), objectIDs...),
+		ObjectHashes:      append([]string(nil), objectHashes...),
+		PolicyVersion:     policyVersion,
+		CapabilityID:      capabilityID,
+		CredentialAlias:   alias,
+		CredentialVersion: credentialVersion,
+		WorkspaceID:       authority.WorkspaceID, DestinationOrigin: authority.DestinationOrigin, CredentialScope: authority.CredentialScope,
 	}
 
 	e.mu.Lock()
-	if len(e.challenges) >= 10_000 {
+	if len(e.challenges) >= 10_000 || e.retainedBytes+c.retainedBytes > maxRetainedApprovalBytes {
 		for id, old := range e.challenges {
 			if time.Now().After(old.ExpiresAt) || old.Status == StatusConsumed || old.Status == StatusDenied {
+				e.retainedBytes -= old.retainedBytes
 				delete(e.challenges, id)
 			}
 		}
-		if len(e.challenges) >= 10_000 {
+		if len(e.challenges) >= 10_000 || e.retainedBytes+c.retainedBytes > maxRetainedApprovalBytes {
 			e.mu.Unlock()
 			return nil, fmt.Errorf("approval: challenge capacity exceeded")
 		}
 	}
 	e.challenges[challengeID] = c
+	e.retainedBytes += c.retainedBytes
 	e.mu.Unlock()
 
 	return cloneChallenge(c), nil
@@ -260,8 +311,38 @@ func (e *Engine) Consume(challengeID string) (*Challenge, error) {
 // ConsumeBound verifies every request-bound field and consumes under one lock.
 // A mismatched request cannot burn or reuse a human's approval.
 func (e *Engine) ConsumeBound(challengeID string, expected BindingInputs) (*Challenge, error) {
+	return e.ConsumeBoundReserved(challengeID, expected, nil)
+}
+
+// ConsumeBoundReserved holds the approval lock across a durable reservation.
+// Reservation failure leaves approval unconsumed. Crash after commit cannot
+// permit replay: the durable store keeps the approval identity unique.
+func (e *Engine) ConsumeBoundReserved(challengeID string, expected BindingInputs, reserve func() error) (*Challenge, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	c, err := e.verifyBoundLocked(challengeID, expected)
+	if err != nil {
+		return nil, err
+	}
+	if reserve != nil {
+		if err := reserve(); err != nil {
+			return nil, err
+		}
+	}
+	c.Status = StatusConsumed
+	return cloneChallenge(c), nil
+}
+
+// VerifyBound checks the complete binding without consuming it. The broker
+// repeats these checks and atomically consumes at its final execution boundary.
+func (e *Engine) VerifyBound(challengeID string, expected BindingInputs) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, err := e.verifyBoundLocked(challengeID, expected)
+	return err
+}
+
+func (e *Engine) verifyBoundLocked(challengeID string, expected BindingInputs) (*Challenge, error) {
 	c, ok := e.challenges[challengeID]
 	if !ok {
 		return nil, fmt.Errorf("approval: challenge not found")
@@ -294,8 +375,7 @@ func (e *Engine) ConsumeBound(challengeID string, expected BindingInputs) (*Chal
 	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(digest[:])), []byte(c.BindingDigest)) != 1 {
 		return nil, fmt.Errorf("approval: binding integrity failed")
 	}
-	c.Status = StatusConsumed
-	return cloneChallenge(c), nil
+	return c, nil
 }
 
 func challengeBinding(c *Challenge) BindingInputs {
@@ -303,7 +383,7 @@ func challengeBinding(c *Challenge) BindingInputs {
 		Provider: c.Provider, Action: c.Action, Resource: c.Resource, CanonArgs: c.CanonArgs,
 		ObjectIDs: c.ObjectIDs, ObjectHashes: c.ObjectHashes, PolicyVersion: c.PolicyVersion,
 		ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano), Nonce: c.Nonce,
-		CapabilityID: c.CapabilityID, CredentialAlias: c.CredentialAlias}
+		CapabilityID: c.CapabilityID, CredentialAlias: c.CredentialAlias, CredentialVersion: c.CredentialVersion, WorkspaceID: c.WorkspaceID, DestinationOrigin: c.DestinationOrigin, CredentialScope: c.CredentialScope}
 }
 
 func cloneChallenge(c *Challenge) *Challenge {

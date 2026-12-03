@@ -110,6 +110,7 @@ export const ApprovalCenter: React.FC<ApprovalCenterProps> = ({ approvals, onRef
                 <div>Action: <span className="text-amber-300 font-bold">{apr.action}</span></div>
                 <div className="col-span-2">Resource: <span className="text-slate-200">{apr.resource}</span></div>
                 <div>Policy Version: <span className="text-slate-200">v{apr.policy_version}</span></div>
+                <div>Credential: <span className="text-slate-200">{apr.credential_alias || 'None'}{apr.credential_version ? ` (version ${apr.credential_version})` : ''}</span></div>
                 <div>Nonce: <span className="text-slate-500">{apr.nonce?.slice(0, 10)}...</span></div>
               </div>
 

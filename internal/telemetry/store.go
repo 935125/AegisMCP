@@ -137,6 +137,10 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("telemetry: startup integrity verification failed: %v", err)
 	}
+	if err := s.VerifyReservations(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err := s.ReconcilePendingIntents(ctx); err != nil {
 		db.Close()
 		return nil, err
@@ -188,6 +192,12 @@ func (s *Store) migrate() error {
 		error_reason     TEXT
 	);
 	CREATE INDEX IF NOT EXISTS idx_intent_status ON execution_intents(status);
+	CREATE TABLE IF NOT EXISTS execution_reservations (
+		execution_id TEXT PRIMARY KEY,
+		approval_id TEXT UNIQUE,
+		binding_json TEXT NOT NULL,
+		binding_hash TEXT NOT NULL
+	);
 	`)
 	if err != nil {
 		return err

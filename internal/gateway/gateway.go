@@ -19,6 +19,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -93,28 +95,29 @@ type mcpTool struct {
 
 // Gateway is the MCP stdio gateway and security pipeline orchestrator.
 type Gateway struct {
-	cfg         *config.Config
-	resolver    *identity.Resolver
-	policyEng   *policy.Engine
-	provStore   *provenance.Store
-	dlpScanner  *scanner.Scanner
-	approvalEng *approval.Engine
-	broker      *broker.Broker
-	audit         *telemetry.Store
-	proxyMgr      *proxy.Manager
-	refMonitor    *pipeline.ReferenceMonitor
-	securityGraph *pipeline.SecurityGraph
-	connCtx       *identity.AuthorizationContext
-	maxPayload  int64
-	initialized bool
-	ready       bool
-	writeMu     sync.Mutex
-	executionMu *sync.Mutex
-	writeErr    error
-	pendingMu   sync.Mutex
-	pending     map[string]context.CancelFunc
-	requests    sync.WaitGroup
-	slots       chan struct{}
+	cfg            *config.Config
+	resolver       *identity.Resolver
+	policyEng      *policy.Engine
+	provStore      *provenance.Store
+	dlpScanner     *scanner.Scanner
+	approvalEng    *approval.Engine
+	broker         *broker.Broker
+	audit          *telemetry.Store
+	proxyMgr       *proxy.Manager
+	refMonitor     *pipeline.ReferenceMonitor
+	securityGraph  *pipeline.SecurityGraph
+	connCtx        *identity.AuthorizationContext
+	maxPayload     int64
+	initialized    bool
+	ready          bool
+	runtimeVersion string
+	writeMu        sync.Mutex
+	executionMu    *sync.Mutex
+	writeErr       error
+	pendingMu      sync.Mutex
+	pending        map[string]context.CancelFunc
+	requests       sync.WaitGroup
+	slots          chan struct{}
 
 	in  *bufio.Reader
 	out *bufio.Writer
@@ -140,44 +143,43 @@ func New(
 	if max <= 0 {
 		max = 1 * 1024 * 1024
 	}
-	var graph *pipeline.SecurityGraph
-	if audit != nil && audit.DB() != nil {
-		graph = pipeline.NewSecurityGraph(5000)
-		_ = graph.AttachStore(audit.DB())
-	}
 	refMon := pipeline.NewReferenceMonitor(resolver, pol, prov, scan, appr, brk, audit)
-	if graph != nil {
-		refMon.SetSecurityGraph(graph)
-	}
 	return &Gateway{
-		cfg:           cfg,
-		resolver:      resolver,
-		policyEng:     pol,
-		provStore:     prov,
-		dlpScanner:    scan,
-		approvalEng:   appr,
-		broker:        brk,
-		audit:         audit,
-		proxyMgr:      proxyMgr,
-		refMonitor:    refMon,
-		securityGraph: graph,
-		maxPayload:    max,
-		executionMu:   &sync.Mutex{},
-		pending:       make(map[string]context.CancelFunc),
-		slots:         make(chan struct{}, 16),
-		in:            bufio.NewReader(os.Stdin),
-		out:           bufio.NewWriter(os.Stdout),
+		cfg:            cfg,
+		resolver:       resolver,
+		policyEng:      pol,
+		provStore:      prov,
+		dlpScanner:     scan,
+		approvalEng:    appr,
+		broker:         brk,
+		audit:          audit,
+		proxyMgr:       proxyMgr,
+		refMonitor:     refMon,
+		maxPayload:     max,
+		runtimeVersion: "development",
+		executionMu:    &sync.Mutex{},
+		pending:        make(map[string]context.CancelFunc),
+		slots:          make(chan struct{}, 16),
+		in:             bufio.NewReader(os.Stdin),
+		out:            bufio.NewWriter(os.Stdout),
 	}
 }
 
 // SetReferenceMonitor overrides or sets the unified reference monitor.
-func (g *Gateway) SetReferenceMonitor(rm *pipeline.ReferenceMonitor) { g.refMonitor = rm }
+func (g *Gateway) SetReferenceMonitor(rm *pipeline.ReferenceMonitor) {
+	g.refMonitor = rm
+	if rm != nil {
+		g.securityGraph = rm.SecurityGraph()
+	}
+}
 
 // ReferenceMonitor returns the active unified reference monitor.
 func (g *Gateway) ReferenceMonitor() *pipeline.ReferenceMonitor { return g.refMonitor }
 
 // SecurityGraph returns the causal security graph attached to the gateway.
 func (g *Gateway) SecurityGraph() *pipeline.SecurityGraph { return g.securityGraph }
+
+func (g *Gateway) SetRuntimeVersion(version string) { g.runtimeVersion = version }
 
 // Run is the main MCP stdio event loop.
 func (g *Gateway) Run(ctx context.Context) (retErr error) {
@@ -359,7 +361,7 @@ func (g *Gateway) handleInitialize(req *jsonRPCRequest) {
 		"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
 		"serverInfo": map[string]interface{}{
 			"name":    "AegisMCP",
-			"version": "2.0.0",
+			"version": g.runtimeVersion,
 		},
 	}
 	g.writeResult(req.ID, result)
@@ -380,6 +382,10 @@ func (g *Gateway) handleToolsList(req *jsonRPCRequest) {
 }
 
 func (g *Gateway) handleToolsCall(ctx context.Context, req *jsonRPCRequest) {
+	if g.resolver == nil || g.policyEng == nil || g.provStore == nil || g.dlpScanner == nil || g.approvalEng == nil || g.broker == nil || g.audit == nil || g.refMonitor == nil {
+		g.writeToolResult(req.ID, map[string]interface{}{"error": "required security dependency unavailable"}, true)
+		return
+	}
 	if g.executionMu != nil {
 		g.executionMu.Lock()
 		defer g.executionMu.Unlock()
@@ -473,13 +479,31 @@ func (g *Gateway) callTool(
 	args json.RawMessage,
 	start time.Time,
 ) (map[string]interface{}, error) {
-	opID := fmt.Sprintf("op_%d_%s", time.Now().UnixNano(), toolName)
+	rawID := make([]byte, 16)
+	if _, err := rand.Read(rawID); err != nil {
+		return nil, fmt.Errorf("gateway: execution identity unavailable")
+	}
+	opID := "op_" + hex.EncodeToString(rawID)
 	var provider, action, resource string
 	var dest string
 	var handles []string
 	var approvalRef string
 
-	if strings.Contains(toolName, "__") {
+	if toolName == "aegis_github" {
+		var input githubArgs
+		if json.Unmarshal(args, &input) != nil {
+			return nil, fmt.Errorf("invalid GitHub arguments")
+		}
+		provider, action, resource, approvalRef = "github", input.Action, input.Resource, input.ChallengeID
+		described, err := g.broker.DescribeOperation(provider, action, resource)
+		if err != nil {
+			return nil, err
+		}
+		dest = described.Origin + described.Path
+		if input.Handle != "" {
+			handles = []string{input.Handle}
+		}
+	} else if strings.Contains(toolName, "__") {
 		parts := strings.SplitN(toolName, "__", 2)
 		provider = parts[0]
 		action = parts[1]
@@ -505,7 +529,11 @@ func (g *Gateway) callTool(
 		case "aegis_read_document":
 			provider = "mockapi"
 			action = "document.read"
-			resource = "demo/managed-document"
+			var input readDocArgs
+			if err := json.Unmarshal(args, &input); err != nil {
+				return nil, fmt.Errorf("invalid document arguments")
+			}
+			resource = input.Resource
 		case "aegis_transform_document":
 			provider = "mockapi"
 			action = "document.transform"
@@ -521,6 +549,7 @@ func (g *Gateway) callTool(
 			var a publishArgs
 			_ = json.Unmarshal(args, &a)
 			resource = a.Destination
+			dest = "mockapi:" + a.Destination
 			if strings.HasPrefix(a.Destination, "http://") || strings.HasPrefix(a.Destination, "https://") {
 				dest = a.Destination
 			}
@@ -535,7 +564,7 @@ func (g *Gateway) callTool(
 
 	env := pipeline.NewEnvelope(
 		opID, authCtx.ID,
-		authCtx.Principal.ID, "agent-"+authCtx.Principal.ID, "", "workspace-default", authCtx.ID,
+		authCtx.Principal.ID, "agent-"+authCtx.Principal.ID, "", authCtx.WorkspaceID, authCtx.ID,
 		authCtx.GetTaintClassification(),
 		toolName, provider, action, resource, "CALL",
 		args, authCtx.ExpiresAt,
@@ -549,8 +578,16 @@ func (g *Gateway) callTool(
 	if g.refMonitor == nil {
 		return nil, fmt.Errorf("reference monitor not initialized")
 	}
+	if toolName == "aegis_publish_issue" || toolName == "aegis_github" {
+		return g.refMonitor.ExecuteBrokered(ctx, env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (*broker.ExecuteRequest, error) {
+			if toolName == "aegis_github" {
+				return g.prepareGitHub(ctx, authCtx, e.CanonicalArgs)
+			}
+			return g.preparePublishIssue(ctx, authCtx, e.CanonicalArgs)
+		})
+	}
 
-	return g.refMonitor.Execute(ctx, env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
+	execute := func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
 		if strings.Contains(toolName, "__") {
 			parts := strings.SplitN(toolName, "__", 2)
 			if g.proxyMgr == nil {
@@ -568,8 +605,6 @@ func (g *Gateway) callTool(
 			return g.toolReadDocument(ctx, authCtx, e.CanonicalArgs, start)
 		case "aegis_transform_document":
 			return g.toolTransformDocument(ctx, authCtx, e.CanonicalArgs, start)
-		case "aegis_publish_issue":
-			return g.toolPublishIssue(ctx, authCtx, e.CanonicalArgs, start)
 		case "aegis_explain_block":
 			return g.toolExplainBlock(ctx, authCtx, e.CanonicalArgs)
 		case "aegis_audit_query":
@@ -577,7 +612,11 @@ func (g *Gateway) callTool(
 		default:
 			return nil, fmt.Errorf("tool %q not found", toolName)
 		}
-	})
+	}
+	if strings.Contains(toolName, "__") || toolName == "aegis_read_document" || toolName == "aegis_transform_document" {
+		return g.refMonitor.ExecuteDelegated(ctx, env, execute)
+	}
+	return g.refMonitor.Execute(ctx, env, execute)
 }
 
 func (g *Gateway) toolTransformDocument(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage, start time.Time) (map[string]interface{}, error) {
@@ -794,7 +833,9 @@ type publishArgs struct {
 	SessionID          string          `json:"session_id"`
 }
 
-func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage, start time.Time) (map[string]interface{}, error) {
+// preparePublishIssue constructs exact provider data. Only the reference monitor
+// and broker may authorize, consume approval, acquire credentials and dispatch.
+func (g *Gateway) preparePublishIssue(ctx context.Context, authCtx *identity.AuthorizationContext, args json.RawMessage) (*broker.ExecuteRequest, error) {
 	var a publishArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return nil, fmt.Errorf("aegis_publish_issue: invalid args: %w", err)
@@ -809,10 +850,10 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 		return nil, fmt.Errorf("aegis_publish_issue: destination classification is fixed by the adapter")
 	}
 	destClass := "public"
-	var handles, hashes []string
+	var handles []string
 	content := []byte(a.Content)
 	if a.Handle != "" {
-		obj, err := g.provStore.Resolve(a.Handle, authCtx.ID)
+		_, err := g.provStore.Resolve(a.Handle, authCtx.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -822,7 +863,6 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 			return nil, resolveErr
 		}
 		handles = []string{a.Handle}
-		hashes = []string{obj.ContentHash}
 	}
 	if authCtx.GetTaintClassification() > identity.ClassPublic {
 		return nil, fmt.Errorf("information flow denied: context exposed to protected content")
@@ -858,55 +898,11 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 	}
 	publishArgs = json.RawMessage(canon)
 
-	// Policy authorization.
-	decReq := &policy.Request{
-		Principal: authCtx.Principal.ID,
-		ContextID: authCtx.ID,
-		Tool:      "aegis_publish_issue",
-		Provider:  "mockapi",
-		Action:    "issue.create",
-		Resource:  a.Destination,
-	}
-	dec := g.policyEng.Preview(decReq)
-
 	// ── Provenance IFC check ──────────────────────────────────────────────
 	if flowErr := g.provStore.EvaluateTransfer(a.Handle, authCtx.ID, destClass); a.Handle != "" && flowErr != nil {
-		// Record flow denial.
-		g.recordDecision(ctx, authCtx, "aegis_publish_issue", "issue.create", a.Destination,
-			policy.Decision{Allowed: false, Code: policy.DecisionDataFlowDenied,
-				RedactedReason: flowErr.Error(), PolicyVersion: dec.PolicyVersion}, start)
 		return nil, fmt.Errorf("information flow denied: %s", flowErr.Error())
 	}
-
-	if err := g.recordDecision(ctx, authCtx, "aegis_publish_issue", "issue.create", a.Destination, dec, start); err != nil {
-		return nil, err
-	}
-	if !dec.Allowed {
-		if dec.RequiresApproval && a.ChallengeID == "" {
-			// Create approval challenge.
-			challenge, err := g.approvalEng.Create(
-				authCtx.Principal.ID, authCtx.ID,
-				"aegis_publish_issue", "mockapi", "issue.create", a.Destination,
-				publishArgs, handles, hashes,
-				dec.PolicyVersion, dec.CapabilityID, "mockapi-demo",
-			)
-			if err != nil {
-				return nil, fmt.Errorf("aegis_publish_issue: approval creation failed: %w", err)
-			}
-			return map[string]interface{}{
-				"status":       "approval_required",
-				"challenge_id": challenge.ID,
-				"expires_at":   challenge.ExpiresAt,
-				"message":      "Human approval required. Submit challenge_id via the management API or CLI.",
-			}, nil
-		}
-		if !dec.RequiresApproval {
-			return nil, fmt.Errorf("authorization denied (%s): %s", dec.Code, dec.RedactedReason)
-		}
-	}
-
-	// Dispatch.
-	result, err := g.broker.Execute(ctx, &broker.ExecuteRequest{
+	return &broker.ExecuteRequest{
 		Principal:       authCtx.Principal.ID,
 		ContextID:       authCtx.ID,
 		Tool:            "aegis_publish_issue",
@@ -917,17 +913,6 @@ func (g *Gateway) toolPublishIssue(ctx context.Context, authCtx *identity.Author
 		ObjectHandles:   handles,
 		ChallengeID:     a.ChallengeID,
 		CredentialAlias: "mockapi-demo",
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return map[string]interface{}{
-		"status":   "published",
-		"mock":     result.Mock,
-		"result":   result.Data,
-		"handle":   a.Handle,
-		"decision": "ALLOWED",
 	}, nil
 }
 
@@ -986,6 +971,7 @@ func (g *Gateway) toolAuditQuery(ctx context.Context, authCtx *identity.Authoriz
 
 func (g *Gateway) builtinTools() []mcpTool {
 	return []mcpTool{
+		{Name: "aegis_github", Description: "Typed broker-mediated GitHub operations. Requires configured policy and a human-authorized credential grant. Reads receive restricted provenance; issue creation requires a public managed handle and the configured approval policy.", InputSchema: json.RawMessage(`{"type":"object","required":["action","resource"],"properties":{"action":{"type":"string","enum":["repository.read","issue.list","pull_request.list","repository.inspect","issue.create"]},"resource":{"type":"string"},"handle":{"type":"string"},"title":{"type":"string"},"challenge_id":{"type":"string"},"expose_raw":{"type":"boolean"}},"additionalProperties":false}`)},
 		{
 			Name:        "aegis_security_status",
 			Description: "Returns the current AegisMCP security runtime status, active mode, policy version, and principal context.",

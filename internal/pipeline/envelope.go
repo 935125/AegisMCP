@@ -4,33 +4,33 @@
 // In accordance with Section 3 and Section 4 of the AegisMCP 5.0 architecture:
 // Every protected operation must pass through one authoritative security pipeline:
 //
-//   AI Agent / MCP Client / Wrapped Worker
-//                     |
-//            Trusted Identity Resolution
-//                     |
-//             Request Normalization
-//                     |
-//            Capability Authorization
-//                     |
-//        Provenance and Context Evaluation
-//                     |
-//          Destination Security Validation
-//                     |
-//               Payload Inspection
-//                     |
-//            Human Approval Verification
-//                     |
-//          Atomic Execution Authorization
-//                     |
-//             Durable Intent Recording
-//                     |
-//          Scoped Credential Acquisition
-//                     |
-//             Trusted Operation Execution
-//                     |
-//          Response Security Processing
-//                     |
-//          Audit Reconciliation and Metrics
+//	AI Agent / MCP Client / Wrapped Worker
+//	                  |
+//	         Trusted Identity Resolution
+//	                  |
+//	          Request Normalization
+//	                  |
+//	         Capability Authorization
+//	                  |
+//	     Provenance and Context Evaluation
+//	                  |
+//	       Destination Security Validation
+//	                  |
+//	            Payload Inspection
+//	                  |
+//	         Human Approval Verification
+//	                  |
+//	       Atomic Execution Authorization
+//	                  |
+//	          Durable Intent Recording
+//	                  |
+//	       Scoped Credential Acquisition
+//	                  |
+//	          Trusted Operation Execution
+//	                  |
+//	       Response Security Processing
+//	                  |
+//	       Audit Reconciliation and Metrics
 package pipeline
 
 import (
@@ -76,26 +76,26 @@ type SecurityEnvelope struct {
 	mu sync.RWMutex
 
 	// 1. Identification & Correlation
-	OperationID     string `json:"operation_id"`
-	CorrelationID   string `json:"correlation_id"`
-	CreatedAt       time.Time `json:"created_at"`
+	OperationID       string    `json:"operation_id"`
+	CorrelationID     string    `json:"correlation_id"`
+	CreatedAt         time.Time `json:"created_at"`
 	ExecutionDeadline time.Time `json:"execution_deadline"`
 
 	// 2. Identity & Context
-	TrustedPrincipal       string `json:"trusted_principal"`
-	LogicalAgentIdentity   string `json:"logical_agent_identity"`
-	VerifiedWorkerIdentity string `json:"verified_worker_identity,omitempty"`
-	WorkspaceIdentity      string `json:"workspace_identity"`
-	AuthorizationContextID string `json:"authorization_context_id"`
-	ContextClassification identity.Classification `json:"context_classification"`
+	TrustedPrincipal       string                  `json:"trusted_principal"`
+	LogicalAgentIdentity   string                  `json:"logical_agent_identity"`
+	VerifiedWorkerIdentity string                  `json:"verified_worker_identity,omitempty"`
+	WorkspaceIdentity      string                  `json:"workspace_identity"`
+	AuthorizationContextID string                  `json:"authorization_context_id"`
+	ContextClassification  identity.Classification `json:"context_classification"`
 
 	// 3. Operation Specification
-	ToolIdentity           string `json:"tool_identity"`
-	Provider               string `json:"provider"`
-	Action                 string `json:"action"`
-	Resource               string `json:"resource"`
-	HTTPMethod             string `json:"http_method,omitempty"`
-	VerifiedDestination    string `json:"verified_destination,omitempty"`
+	ToolIdentity        string `json:"tool_identity"`
+	Provider            string `json:"provider"`
+	Action              string `json:"action"`
+	Resource            string `json:"resource"`
+	HTTPMethod          string `json:"http_method,omitempty"`
+	VerifiedDestination string `json:"verified_destination,omitempty"`
 
 	// 4. Arguments & Payload Hashes
 	CanonicalArgs json.RawMessage `json:"canonical_args"`
@@ -109,6 +109,7 @@ type SecurityEnvelope struct {
 	CredentialCapability string `json:"credential_capability,omitempty"`
 	PolicyVersion        int    `json:"policy_version"`
 	ApprovalReference    string `json:"approval_reference,omitempty"`
+	CredentialAlias      string `json:"credential_alias,omitempty"`
 
 	// 7. Lifecycle State
 	State       OperationState `json:"state"`
@@ -128,58 +129,38 @@ func NewEnvelope(
 		deadline = time.Now().Add(30 * time.Second)
 	}
 	return &SecurityEnvelope{
-		OperationID:            opID,
-		CorrelationID:          corrID,
-		CreatedAt:              time.Now().UTC(),
-		ExecutionDeadline:      deadline,
-		TrustedPrincipal:       principal,
-		LogicalAgentIdentity:   agentID,
-		VerifiedWorkerIdentity: workerID,
-		WorkspaceIdentity:      workspace,
-		AuthorizationContextID: ctxID,
-		ContextClassification: ctxClass,
-		ToolIdentity:           tool,
-		Provider:               provider,
-		Action:                 action,
-		Resource:               resource,
-		HTTPMethod:             httpMethod,
-		CanonicalArgs:          args,
+		OperationID:             opID,
+		CorrelationID:           corrID,
+		CreatedAt:               time.Now().UTC(),
+		ExecutionDeadline:       deadline,
+		TrustedPrincipal:        principal,
+		LogicalAgentIdentity:    agentID,
+		VerifiedWorkerIdentity:  workerID,
+		WorkspaceIdentity:       workspace,
+		AuthorizationContextID:  ctxID,
+		ContextClassification:   ctxClass,
+		ToolIdentity:            tool,
+		Provider:                provider,
+		Action:                  action,
+		Resource:                resource,
+		HTTPMethod:              httpMethod,
+		CanonicalArgs:           append(json.RawMessage(nil), args...),
 		EffectiveClassification: ctxClass,
-		State:                  StateReceived,
+		State:                   StateReceived,
 	}
 }
 
 // Digest computes a deterministic SHA-256 cryptographic digest of the critical operation
 // parameters. Any modification to arguments, destinations, or capabilities changes this hash.
 func (e *SecurityEnvelope) Digest() string {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	h := sha256.New()
-	h.Write([]byte(e.OperationID))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.TrustedPrincipal))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.WorkspaceIdentity))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.ToolIdentity))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.Provider))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.Action))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.Resource))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.ArgsHash))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.VerifiedDestination))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.EffectiveClassification.String()))
-	h.Write([]byte("|"))
-	h.Write([]byte(fmt.Sprintf("%d", e.PolicyVersion)))
-	h.Write([]byte("|"))
-	h.Write([]byte(e.ApprovalReference))
-	return hex.EncodeToString(h.Sum(nil))
+	copy := e.snapshot()
+	copy.State, copy.StateReason = "", ""
+	data, err := json.Marshal(copy)
+	if err != nil {
+		return ""
+	}
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
 }
 
 // Transition moves the envelope to a new lifecycle state according to strict deterministic
@@ -226,9 +207,30 @@ func (e *SecurityEnvelope) SetValidatedArgs(canonArgs json.RawMessage, canonHash
 	if e.State != StateReceived {
 		return fmt.Errorf("%w: cannot set args in state %s", ErrEnvelopeImmutable, e.State)
 	}
-	e.CanonicalArgs = canonArgs
+	e.CanonicalArgs = append(json.RawMessage(nil), canonArgs...)
 	e.ArgsHash = canonHash
 	return nil
+}
+
+// snapshot gives the monitor exclusive ownership of operation data. The caller
+// must not mutate the input concurrently while this snapshot is being taken.
+func (e *SecurityEnvelope) snapshot() *SecurityEnvelope {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return &SecurityEnvelope{
+		OperationID: e.OperationID, CorrelationID: e.CorrelationID,
+		CreatedAt: e.CreatedAt, ExecutionDeadline: e.ExecutionDeadline,
+		TrustedPrincipal: e.TrustedPrincipal, LogicalAgentIdentity: e.LogicalAgentIdentity,
+		VerifiedWorkerIdentity: e.VerifiedWorkerIdentity, WorkspaceIdentity: e.WorkspaceIdentity,
+		AuthorizationContextID: e.AuthorizationContextID, ContextClassification: e.ContextClassification,
+		ToolIdentity: e.ToolIdentity, Provider: e.Provider, Action: e.Action, Resource: e.Resource,
+		HTTPMethod: e.HTTPMethod, VerifiedDestination: e.VerifiedDestination,
+		CanonicalArgs: append(json.RawMessage(nil), e.CanonicalArgs...), ArgsHash: e.ArgsHash,
+		DataObjectRefs: append([]string(nil), e.DataObjectRefs...), EffectiveClassification: e.EffectiveClassification,
+		CredentialCapability: e.CredentialCapability, PolicyVersion: e.PolicyVersion,
+		ApprovalReference: e.ApprovalReference, CredentialAlias: e.CredentialAlias,
+		State: e.State, StateReason: e.StateReason,
+	}
 }
 
 // SetDestination records the validated and normalized destination origin.

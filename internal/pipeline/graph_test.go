@@ -88,10 +88,9 @@ func TestSecurityGraphSQLitePersistenceAndRestartRecovery(t *testing.T) {
 	env.DataObjectRefs = []string{"data_vault_secret"}
 	_ = env.Transition(StateDenied, "DLP blocked leak attempt")
 
-	graph1.RecordOperation(env, "DLP_VIOLATION", "DLP blocked leak attempt", false, false)
-
-	// Wait briefly for non-blocking async sqlite write to complete
-	time.Sleep(50 * time.Millisecond)
+	if err := graph1.RecordOperation(env, "DLP_VIOLATION", "DLP blocked leak attempt", false, false); err != nil {
+		t.Fatal(err)
+	}
 
 	// Simulate daemon restart: create brand-new graph2 and attach the same db
 	graph2 := NewSecurityGraph(1000)
@@ -116,5 +115,30 @@ func TestSecurityGraphSQLitePersistenceAndRestartRecovery(t *testing.T) {
 	}
 	if incident.Explanation != "DLP blocked leak attempt" {
 		t.Errorf("expected explanation 'DLP blocked leak attempt', got %s", incident.Explanation)
+	}
+	if incident.Classification != identity.ClassConfidential {
+		t.Fatal("classification changed after graph recovery")
+	}
+}
+
+func TestSecurityGraphWriteFailureDoesNotPublishPartialEvidence(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := NewSecurityGraph(100)
+	if err := g.AttachStore(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	env := NewEnvelope("write-failure", "", "developer", "agent", "", "workspace", "ctx", identity.ClassPublic, "tool", "fixture", "read", "fixture", "CALL", json.RawMessage(`{}`), time.Now().Add(time.Minute))
+	if err := g.RecordOperation(env, "DENIED", "fixture", false, false); err == nil {
+		t.Fatal("closed graph database accepted durable evidence")
+	}
+	nodes, edges := g.Query(100)
+	if len(nodes) != 0 || len(edges) != 0 {
+		t.Fatal("failed transaction exposed partial graph evidence")
 	}
 }

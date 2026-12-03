@@ -27,6 +27,9 @@ type canaryProvider struct {
 }
 
 func (p *canaryProvider) Name() string { return "canary-provider" }
+func (p *canaryProvider) DescribeOperation(action, resource string) (broker.OperationDescriptor, error) {
+	return broker.OperationDescriptor{Origin: "mock://canary", Path: resource, Scope: action}, nil
+}
 
 func (p *canaryProvider) ValidateRequest(action, resource string, args json.RawMessage) error {
 	return nil
@@ -92,6 +95,9 @@ func TestZeroCanaryCredentialLeakageAcrossInterfaces(t *testing.T) {
 
 	resolver := identity.NewResolver(config.ModeBroker)
 	authCtx := resolver.CreateConnectionContext("developer", "Canary Principal")
+	if err := v.SetAuthority("canary-alias", vault.Authority{Principal: authCtx.Principal.ID, ContextID: authCtx.ID, WorkspaceID: authCtx.WorkspaceID, Tool: "aegis_send_data", Origin: "mock://canary", Resources: []string{"demo/target"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
 
 	proxyMgr := proxy.NewManager(prov)
 	proxyMgr.SetGuards(pol, scan)

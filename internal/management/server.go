@@ -1,11 +1,12 @@
 // Package management implements the local AegisMCP Management API.
 //
 // SECURITY:
-// - Bound to 127.0.0.1 by default.
-// - Requires Bearer token authentication on all endpoints.
-// - Enforces strict Origin validation for state-modifying requests.
-// - Sets security response headers on all responses.
-// - Never exposes agent-accessible approval or policy-activation endpoints via MCP tools.
+//   - Bound to 127.0.0.1 by default.
+//   - Requires Bearer token authentication on administrative API endpoints;
+//     the non-sensitive health endpoint and static UI are public.
+//   - Enforces strict Origin validation for state-modifying requests.
+//   - Sets security response headers on all responses.
+//   - Never exposes agent-accessible approval or policy-activation endpoints via MCP tools.
 package management
 
 import (
@@ -23,33 +24,39 @@ import (
 
 	"github.com/intern_ali/aegismcp/internal/approval"
 	"github.com/intern_ali/aegismcp/internal/config"
+	"github.com/intern_ali/aegismcp/internal/identity"
 	"github.com/intern_ali/aegismcp/internal/isolation"
 	"github.com/intern_ali/aegismcp/internal/pipeline"
 	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/provenance"
+	"github.com/intern_ali/aegismcp/internal/proxy"
 	"github.com/intern_ali/aegismcp/internal/replay"
+	"github.com/intern_ali/aegismcp/internal/scanner"
 	"github.com/intern_ali/aegismcp/internal/telemetry"
 	"github.com/intern_ali/aegismcp/internal/vault"
 )
 
 // Server is the HTTP management API server.
 type Server struct {
-	cfg         *config.Config
-	token       string // management bearer token
-	policyEng   *policy.Engine
-	provStore   *provenance.Store
-	approvalEng *approval.Engine
-	audit       *telemetry.Store
-	v           *vault.Vault
-	replayEng   *replay.Engine
-	graph       *pipeline.SecurityGraph
-	uiFS        fs.FS
-	mux         *http.ServeMux
-	readToken   string
-	version     string
-	isolation   *isolation.IsolationInfo
-	shutdown    context.CancelFunc
-	adminMu     sync.Mutex
+	cfg            *config.Config
+	token          string // management bearer token
+	policyEng      *policy.Engine
+	provStore      *provenance.Store
+	approvalEng    *approval.Engine
+	audit          *telemetry.Store
+	v              *vault.Vault
+	replayEng      *replay.Engine
+	graph          *pipeline.SecurityGraph
+	uiFS           fs.FS
+	mux            *http.ServeMux
+	readToken      string
+	version        string
+	isolation      *isolation.IsolationInfo
+	shutdown       context.CancelFunc
+	adminMu        sync.Mutex
+	runtimeContext *identity.AuthorizationContext
+	scanner        *scanner.Scanner
+	inventory      []proxy.ServerRegistration
 }
 
 func (s *Server) SetReadToken(token string) { s.readToken = token }
@@ -93,6 +100,8 @@ func New(
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/api/v1/mcp", s.auth(s.handleInventory))
+	s.mux.HandleFunc("/api/v1/vault/authority", s.auth(s.handleVaultAuthority))
 	s.mux.HandleFunc("/api/v1/health", s.handleHealth)
 	s.mux.HandleFunc("/api/v1/status", s.auth(s.handleStatus))
 	s.mux.HandleFunc("/api/v1/events", s.auth(s.handleEvents))
@@ -137,6 +146,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		r.Body = http.MaxBytesReader(w, r.Body, 1024*1024)
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(15 * time.Second))
+		if r.URL.Path != "/api/v1/events/stream" {
+			_ = controller.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -438,11 +452,15 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGraph(w http.ResponseWriter, r *http.Request) {
+	if workspace := r.URL.Query().Get("workspace_id"); workspace != "" && workspace != s.cfg.WorkspaceID {
+		s.writeError(w, 403, "workspace access denied")
+		return
+	}
 	if s.graph == nil {
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{"nodes": []interface{}{}, "edges": []interface{}{}})
 		return
 	}
-	nodes, edges := s.graph.Query(200)
+	nodes, edges := s.graph.QueryWorkspace(s.cfg.WorkspaceID, 200)
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"nodes": nodes,
 		"edges": edges,
@@ -460,7 +478,7 @@ func (s *Server) handleIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	incident, found := s.graph.GetIncident(opID)
-	if !found {
+	if !found || incident.WorkspaceID != s.cfg.WorkspaceID {
 		s.writeError(w, http.StatusNotFound, fmt.Sprintf("incident for operation %q not found", opID))
 		return
 	}

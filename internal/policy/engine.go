@@ -109,6 +109,11 @@ type rateLimiter struct {
 	lastTick time.Time
 }
 
+type rateLimitKey struct {
+	version    int
+	capability string
+}
+
 func newRateLimiter(rpm int) *rateLimiter {
 	return &rateLimiter{
 		tokens:   float64(rpm),
@@ -144,7 +149,7 @@ func min(a, b float64) float64 {
 type Engine struct {
 	activation sync.RWMutex
 	snapshot   unsafe.Pointer // *Snapshot — atomically swapped
-	limiters   sync.Map       // capability ID -> *rateLimiter
+	limiters   sync.Map       // policy version and capability ID -> *rateLimiter
 }
 
 // NewEngine creates an Engine from the given PolicyFile.
@@ -187,6 +192,7 @@ func (e *Engine) Reload(pf *PolicyFile) error {
 	if snap.Version <= e.current().Version {
 		return fmt.Errorf("policy: activation requires a strictly newer version")
 	}
+	e.limiters.Clear()
 	atomic.StorePointer(&e.snapshot, unsafe.Pointer(snap))
 	return nil
 }
@@ -214,12 +220,12 @@ type Decision struct {
 
 // Evaluate makes a deterministic default-deny authorization decision.
 func (e *Engine) Evaluate(req *Request) Decision {
-	return e.evaluate(req,true)
+	return e.evaluate(req, true)
 }
 
 // Preview performs gateway preflight without spending the execution rate budget.
 // Only Evaluate at the final broker/worker/transform boundary authorizes execution.
-func (e *Engine) Preview(req *Request) Decision {return e.evaluate(req,false)}
+func (e *Engine) Preview(req *Request) Decision { return e.evaluate(req, false) }
 
 func (e *Engine) evaluate(req *Request, consumeRate bool) Decision {
 	snap := e.current()
@@ -281,7 +287,11 @@ func (e *Engine) evaluate(req *Request, consumeRate bool) Decision {
 
 		// Rate limit check.
 		if consumeRate && cap.RequestsPerMinute > 0 {
-			lv, _ := e.limiters.LoadOrStore(cap.ID, newRateLimiter(cap.RequestsPerMinute))
+			key := rateLimitKey{snap.Version, cap.ID}
+			lv, exists := e.limiters.Load(key)
+			if !exists {
+				lv, _ = e.limiters.LoadOrStore(key, newRateLimiter(cap.RequestsPerMinute))
+			}
 			if !lv.(*rateLimiter).Allow() {
 				return Decision{Allowed: false, Code: DecisionRateLimitExceeded,
 					RedactedReason: "Capability rate limit exceeded.", PolicyVersion: snap.Version}
@@ -422,6 +432,12 @@ func compile(pf *PolicyFile) (*Snapshot, error) {
 		}
 		if cap.Principal == "" || cap.Provider == "" || len(cap.Resources) == 0 || cap.RequestsPerMinute < 0 {
 			return nil, fmt.Errorf("policy: capability %q has invalid identity, resources, or rate", cap.ID)
+		}
+		// These fields existed in the schema but were never evaluated by this
+		// production engine. Reject activation rather than silently widening a
+		// grant until the final execution boundary supports the constraint.
+		if cap.SingleUse || cap.MaxExecutionCount != 0 || cap.Workspace != "" || len(cap.HTTPMethods) > 0 || len(cap.URLPaths) > 0 || cap.CredentialScope != "" || cap.Classification != "" {
+			return nil, fmt.Errorf("policy: capability %q uses constraints unsupported by production dispatch", cap.ID)
 		}
 		for _, stamp := range []string{cap.ValidFrom, cap.ValidUntil} {
 			if stamp != "" {

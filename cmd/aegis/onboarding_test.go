@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/intern_ali/aegismcp/internal/isolation"
+	"github.com/intern_ali/aegismcp/internal/vault"
+	"gopkg.in/yaml.v3"
+)
+
+func TestDaemonRejectsSharedStateOnDifferentPort(t *testing.T) {
+	cfg, stop := serviceFixture(t)
+	defer stop()
+	for _, separateData := range []bool{false, true} {
+		other := *cfg
+		if separateData {
+			other.DataDir = t.TempDir()
+		}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.ManagementPort = listener.Addr().(*net.TCPAddr).Port
+		listener.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err = daemonWithWorker(ctx, &other, &isolation.IsolationInfo{Platform: "synthetic-test"}, newTestDemoWorker)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "state unavailable") {
+			t.Fatalf("shared state was not exclusively locked: %v", err)
+		}
+	}
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := storeCredential([]string{"--config", configPath, "fixture", "github", "repository.read"}, nil); err == nil || !strings.Contains(err.Error(), "stop the daemon") {
+		t.Fatal("offline credential modification did not honor runtime lock")
+	}
+}
+
+func TestCredentialCLIRejectsSecretArgumentWithoutEcho(t *testing.T) {
+	const secret = "MOCK_STDIN_FIXTURE_NEVER_REAL"
+	err := storeCredential([]string{"fixture", "github", "repository.read", secret}, nil)
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatal("legacy argv secret accepted or echoed")
+	}
+}
+
+func TestCredentialCLIProvisionsSelectedVaultFromStdin(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("disk vault requires Windows DPAPI")
+	}
+	cfg, stop := serviceFixture(t)
+	stop()
+	cfg.Demo.Enabled = false
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const secret = "MOCK_STDIN_FIXTURE_NEVER_REAL"
+	if err := storeCredential([]string{"--config", configPath, "fixture", "github", "repository.read"}, strings.NewReader(secret+"\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := v.GetMetadata("fixture")
+	if err != nil || meta.Provider != "github" || !meta.Available {
+		t.Fatal("selected vault was not provisioned")
+	}
+	if v.ResolutionCount() != 0 {
+		t.Fatal("provisioning resolved a credential")
+	}
+}
+
+func TestBrokerModeDoesNotInterceptUnmediatedHTTPClient(t *testing.T) {
+	_, stop := serviceFixture(t)
+	defer stop()
+	// This negative control proves the declared boundary: an unrelated client
+	// still reaches its own loopback receiver. It must never imply OS isolation.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+	defer upstream.Close()
+	response, err := (&http.Client{Timeout: time.Second}).Get(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != 204 {
+		t.Fatal("unmediated network negative control failed")
+	}
+}

@@ -10,6 +10,7 @@
 package provenance
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -65,6 +66,8 @@ type Store struct {
 	content      map[string][]byte
 	depth        map[string]int
 	contentBytes int
+	blobs        map[string][]byte
+	blobRefs     map[string]int
 	maxSize      int
 	db           *sql.DB
 	ownedDB      bool
@@ -76,10 +79,12 @@ func NewStore(maxObjects int) *Store {
 		maxObjects = 10_000
 	}
 	return &Store{
-		objects: make(map[string]*Object, 256),
-		content: make(map[string][]byte),
-		depth:   make(map[string]int),
-		maxSize: maxObjects,
+		objects:  make(map[string]*Object, 256),
+		content:  make(map[string][]byte),
+		depth:    make(map[string]int),
+		blobs:    make(map[string][]byte),
+		blobRefs: make(map[string]int),
+		maxSize:  maxObjects,
 	}
 }
 
@@ -172,10 +177,10 @@ func (s *Store) registerWithTransform(
 	}
 
 	if len(s.objects) >= s.maxSize {
-		return nil, fmt.Errorf("provenance: object store capacity exceeded (%d)", s.maxSize)
-	}
-	if s.contentBytes+len(content) > maxTotalContentBytes {
-		return nil, fmt.Errorf("provenance: aggregate content memory limit exceeded")
+		s.expireLocked()
+		if len(s.objects) >= s.maxSize {
+			return nil, fmt.Errorf("provenance: object store capacity exceeded (%d)", s.maxSize)
+		}
 	}
 
 	// Generate opaque 128-bit handle ("data_<32-hex>").
@@ -190,6 +195,16 @@ func (s *Store) registerWithTransform(
 
 	sum := sha256.Sum256(content)
 	contentHash := "sha256-" + hex.EncodeToString(sum[:])
+	shared, exists := s.blobs[contentHash]
+	if exists && !bytes.Equal(shared, content) {
+		return nil, fmt.Errorf("provenance: content hash collision")
+	}
+	if !exists && s.contentBytes+len(content) > maxTotalContentBytes {
+		s.expireLocked()
+		if s.contentBytes+len(content) > maxTotalContentBytes {
+			return nil, fmt.Errorf("provenance: aggregate content memory limit exceeded")
+		}
+	}
 
 	// Validate all parents under the same lock as registration; never ignore
 	// missing provenance or allow cross-owner and expired derivations.
@@ -233,7 +248,12 @@ func (s *Store) registerWithTransform(
 		PolicyVersion:        policyVersion,
 		LineageVerified:      true,
 	}
-	copyContent := append([]byte{}, content...)
+	var copyContent []byte
+	if exists {
+		copyContent = shared
+	} else {
+		copyContent = append([]byte{}, content...)
+	}
 
 	// Optional SQLite persistence
 	if s.db != nil {
@@ -257,7 +277,11 @@ func (s *Store) registerWithTransform(
 		}
 	}
 	s.objects[id], s.content[id], s.depth[id] = obj, copyContent, depth
-	s.contentBytes += len(copyContent)
+	if !exists {
+		s.blobs[contentHash] = copyContent
+		s.contentBytes += len(copyContent)
+	}
+	s.blobRefs[contentHash]++
 	return cloneObject(obj), nil
 }
 

@@ -29,7 +29,12 @@ import (
 // Invariant 1: Every mediated protected operation requires valid authorization.
 func TestInvariant01_ValidAuthorizationRequired(t *testing.T) {
 	pol, _ := policy.NewEngine(&policy.PolicyFile{Version: 1, Default: "deny"})
-	rm := pipeline.NewReferenceMonitor(nil, pol, nil, scanner.NewScanner(scanner.DefaultConfig(), nil), nil, nil, nil)
+	audit, err := telemetry.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer audit.Close()
+	rm := pipeline.NewReferenceMonitor(nil, pol, provenance.NewStore(100), scanner.NewScanner(scanner.DefaultConfig(), nil), approval.NewEngine(time.Minute), nil, audit)
 
 	env := pipeline.NewEnvelope(
 		"op-inv-1", "corr-1", "unauthorized-agent", "agent-1", "", "workspace-1", "ctx-1",
@@ -37,7 +42,8 @@ func TestInvariant01_ValidAuthorizationRequired(t *testing.T) {
 		json.RawMessage(`{}`), time.Now().Add(5*time.Second),
 	)
 
-	_, err := rm.Execute(context.Background(), env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
+	auth := &identity.AuthorizationContext{ID: "ctx-1", WorkspaceID: "workspace-1", Principal: &identity.Principal{ID: "unauthorized-agent"}, ExpiresAt: time.Now().Add(time.Hour)}
+	_, err = rm.Execute(identity.WithAuthContext(context.Background(), auth), env, func(ctx context.Context, e *pipeline.SecurityEnvelope) (map[string]interface{}, error) {
 		t.Fatal("INVARIANT 1 VIOLATED: unapproved operation executed")
 		return nil, nil
 	})
@@ -223,13 +229,13 @@ func TestInvariant11_PolicyReplayNoSideEffects(t *testing.T) {
 
 	// Log a historical event
 	_ = store.Record(context.Background(), &telemetry.Event{
-		EventType:      telemetry.EventAuthDecision,
-		Principal:      "developer",
-		Tool:           "mock_tool",
-		Action:         "test.action",
-		Resource:       "demo/resource",
-		DecisionCode:   "ALLOWED",
-		Allowed:        true,
+		EventType:    telemetry.EventAuthDecision,
+		Principal:    "developer",
+		Tool:         "mock_tool",
+		Action:       "test.action",
+		Resource:     "demo/resource",
+		DecisionCode: "ALLOWED",
+		Allowed:      true,
 	})
 
 	rep := replay.New(store)

@@ -1,133 +1,62 @@
-# AegisMCP 6.0 Complete Mediation & Resilient Agent Security Architecture
+﻿# Runtime architecture and observed execution paths
 
-## 1. Architectural Philosophy & Engineering Objective
-
-AegisMCP 6.0 operates as an authoritative, complete-mediation security reference monitor governing interactions between AI coding agents (such as Google Antigravity, Claude Code, Cursor), Model Context Protocol (MCP) clients, local data stores, credentials, and external network destinations.
-
-In accordance with complete mediation principles, **every single protected operation passes through a single authoritative, deterministic pipeline** (`internal/pipeline.ReferenceMonitor`) regardless of whether it originates from:
-- A direct MCP tool invocation (`internal/gateway.Gateway.callTool`)
-- A downstream proxied MCP worker (`internal/proxy.DownstreamProxy`)
-- A credentialed broker request (`internal/broker.Broker.Execute`)
-
-```text
-AI Agent / MCP Client / Antigravity Gateway
-                  │
-     [Gateway Transport Normalization]
-                  │
-                  ▼
-┌────────────────────────────────────────────────────────┐
-│        ReferenceMonitor.Execute(ctx, env, exec)        │
-│                                                        │
-│  Stage 1:  Trusted Identity Resolution                 │
-│  Stage 2:  Request Normalization & Digesting (ArgsHash)│
-│  Stage 3:  Capability Authorization (Default Deny)     │
-│  Stage 4:  Provenance & Context Evaluation (Lattice ⊔) │
-│  Stage 5:  Destination Security & Dial-Time IP Pinning │
-│  Stage 6:  Payload Inspection (Deterministic DLP)      │
-│  Stage 7:  Human Approval Verification (One-Time)      │
-│  Stage 8:  Atomic Intent Pre-Logging (SQLite)          │
-│  Stage 9:  Scoped Credential Acquisition (DPAPI Vault) │
-│  Stage 10: Trusted Operation Execution (Provider/Proxy)│
-│  Stage 11: Response Security Processing (Outbound DLP) │
-│  Stage 12: Audit Reconciliation & Causal Graph Update  │
-└────────────────────────────────────────────────────────┘
-                  │
-        ┌─────────┴─────────┐
-        ▼                   ▼
-[Trusted Provider]   [Downstream Worker]
-  (GitHub, Mock)    (Filesystem, SQLite)
-```
-
-Zero bypass paths exist. Denied requests yield **zero side-effects**: no provider dispatches, zero credential lookups, zero outbound network transmissions, and zero downstream worker subprocess executions.
-
----
-
-## 2. Unified Operation Security Envelope
-
-All security decisions evaluate a typed, immutable `SecurityEnvelope` (`internal/pipeline/envelope.go`). Callers cannot bypass security by supplying untrusted metadata or modifying arguments post-authorization.
+This describes inspected wiring, not universal protection. The [current independent engineering report](V7_ENGINEERING_REPORT.md) records evidence and release gates; [entrypoints.v6.json](entrypoints.v6.json) retains the operation inventory established during the previous checkpoint.
 
 ```mermaid
-stateDiagram-v2
-    [*] --> RECEIVED
-    RECEIVED --> VALIDATED : Normalized & Hashed
-    RECEIVED --> DENIED : Parse / Normalization Error
-    VALIDATED --> AUTHORIZED : Capability Granted
-    VALIDATED --> APPROVAL_REQUIRED : Sensitive Operation
-    VALIDATED --> DENIED : Default Deny / Explicit Deny
-    APPROVAL_REQUIRED --> APPROVED : Human Review
-    APPROVAL_REQUIRED --> DENIED : Rejected / Timeout
-    APPROVED --> INTENT_RECORDED : Pre-Logging in SQLite
-    AUTHORIZED --> INTENT_RECORDED : Pre-Logging in SQLite
-    INTENT_RECORDED --> DISPATCHED : Dispatched to Broker
-    INTENT_RECORDED --> FAILED : Pre-Dispatch Failure
-    DISPATCHED --> SUCCEEDED : Completed
-    DISPATCHED --> FAILED : Execution Error
-    DISPATCHED --> INDETERMINATE : Interrupted / Crashed
-    SUCCEEDED --> [*]
-    FAILED --> [*]
-    DENIED --> [*]
-    INDETERMINATE --> [*]
+flowchart LR
+  Client[MCP client] --> Bridge[aegis serve: stdio to authenticated local IPC]
+  Bridge --> Daemon[Persistent daemon: trusted shared context]
+  Daemon --> Gateway[Gateway framing, schemas and canonicalization]
+  Gateway --> Monitor[Shared ReferenceMonitor]
+  Monitor --> Read[Managed mock document read]
+  Read --> Broker[Independent broker checks]
+  Monitor --> Transform[Trusted managed transformation]
+  Monitor --> Prepare[Typed publication preparation]
+  Prepare --> Approval[Create challenge or verify exact binding]
+  Approval --> Broker
+  Broker --> Intent[Durable intent]
+  Intent --> Vault[Exact authority and version-bound credential acquisition]
+  Vault --> Provider[Trusted provider execution]
+  Monitor --> Proxy[Downstream proxy: independent checks and intent]
+  Proxy --> Worker[Approved executor]
+  Monitor --> Graph[Shared SQLite causal graph]
+  Human[Authenticated human management API] --> Approval
+  Human --> Graph
+  Human --> Grant[Principal, context, workspace, origin and resource grant]
+  Grant --> Vault
+  Broker --> GitHub[Registered typed GitHub adapter]
+  Proxy --> Local[Reviewed filesystem and SQLite adapters]
 ```
 
-### 2.1 Envelope Fields
-- **Identification:** `OperationID`, `CorrelationID`, `CreatedAt`, `ExecutionDeadline`
-- **Identity & Context:** `TrustedPrincipal`, `LogicalAgentIdentity`, `VerifiedWorkerIdentity`, `WorkspaceIdentity`, `AuthorizationContextID`, `ContextClassification`
-- **Operation:** `ToolIdentity`, `Provider`, `Action`, `Resource`, `HTTPMethod`, `VerifiedDestination`
-- **Payload & Integrity:** `CanonicalArgs`, `ArgsHash` (SHA-256)
-- **Lineage:** `DataObjectRefs`, `EffectiveClassification`
-- **Policy & Approval:** `CredentialCapability`, `PolicyVersion`, `ApprovalReference`
-- **Cryptographic Binding:** Deterministic SHA-256 hash across canonical parameters guaranteeing argument invariance across stages.
+The daemon creates one monitor and graph before accepting clients. Management uses the same graph. Gateway connections share an execution mutex and trusted exposure context. Reconnects preserve taint; restart restoration conservatively raises it to Restricted.
 
----
+The monitor requires trusted identity, policy, provenance, scanner, approval and audit dependencies. It snapshots operation bytes/handles, applies a deadline, authorizes the actual requested resource, computes trusted classification, checks destination metadata and DLP, then records intent before executor entry. Generic approved callbacks consume a bound approval before execution. Publication preparation returns typed operation data after initial checks; it does not receive credentials or dispatch authority. The broker independently repeats authorization, IFC, DLP, exact approval verification/consumption and durable intent before credential acquisition.
 
-## 3. Persistent Causal Security Graph in SQLite
+Approvals bind principal, context, tool, provider, action, resource, canonical provider arguments, object IDs/hashes, policy/capability, credential alias/version, expiry and nonce. The broker checks credential version again atomically during resolution. Removal retains a version tombstone so alias recreation cannot revive old approvals.
 
-In AegisMCP 6.0, the runtime security lineage graph (`internal/pipeline.SecurityGraph`) is backed by persistent relational tables in SQLite (`telemetry.db`), surviving daemon restarts and enabling audit forensics across sessions:
+Final broker, transform and worker paths retain independent policy checks and version holds. Already-dispatched calls finish under their held policy; revocation does not recall transmitted bytes. Preflight uses Preview. The monitor owns final admission for local metadata callbacks; broker, worker and transform dispatch use a service-selected delegated path and consume their own rate budget once. Caller metadata cannot select that route. Rate limiters are keyed by policy version and capability, so stricter reloads do not inherit broader old budgets.
 
-1. **`causal_graph_nodes`**: Tracks every actor, operation envelope, and data object.
-   - `id` (TEXT PRIMARY KEY), `label` (TEXT), `classification` (TEXT), `node_type` (TEXT), `created_at` (DATETIME).
-2. **`causal_graph_edges`**: Directed, typed edges establishing causality and data lineage.
-   - `from_node` (TEXT), `to_node` (TEXT), `edge_type` (TEXT: `ACTOR_INVOKED`, `CONSUMED_DATA`, `PRODUCED_DATA`, `EVALUATED_BY`), `created_at` (DATETIME).
-3. **`causal_incidents`**: Security policy violations and containment actions.
-   - `id` (TEXT PRIMARY KEY), `operation_id` (TEXT), `violation_type` (TEXT), `severity` (TEXT), `details` (TEXT), `created_at` (DATETIME).
+| Protected surface | Route or limitation |
+| --- | --- |
+| Status, capabilities, explain, audit query | Gateway → monitor → local read |
+| Managed content | Gateway → monitor → broker → synthetic provider → provenance |
+| Transform/exposure | Gateway → monitor → trusted transform → provenance/taint |
+| Publication | Gateway → monitor → typed preparation → broker → provider |
+| Downstream tool | Gateway → monitor → proxy → approved executor |
+| Credentials | Broker → version-checked vault; startup DLP enrollment is trusted initialization |
+| GitHub HTTP | aegis_github reaches five typed fixed-origin operations through monitor preparation and independent broker checks; local TLS integration evidence exists |
+| Generic HTTP | netgateway has separate checks; no daemon route instantiates it; complete mediation is not claimed |
+| Human approvals | Authenticated management API/CLI; no self-approval MCP tool |
+| Policy activation | CLI startup loading; management validation/replay; reviewed activation incomplete |
+| Worker launch | Synthetic daemon worker plus persisted, reviewed filesystem/SQLite activation; arbitrary registered executables are not activated |
+| Declassification | Unsupported; ordinary transforms cannot downgrade |
 
-### 3.1 Restart Recovery
-Upon startup, `SecurityGraph.AttachStore(db)` executes queries against these tables, reconstructing the in-memory graph so that historical taints and ancestor relationships are preserved across process recycles.
+Graph transactions complete synchronously and fail visibly. Edges describe observed references and requested destinations. Executor success alone does not assert credential use or transmission. Workspace-filtered queries and transactional count retention are implemented. External integrity checkpoints, archival policy and complete causal lineage in every incident remain open. The dashboard labels recorded argument bytes separately from unrecorded network wire sizes.
 
----
+Managed objects have independent random identities, owner, classification, parents and expiry. Equal immutable content shares in-memory bytes after hash and byte comparison; authority is never merged. Durable recovery verifies each bound object before rebuilding storage sharing. The 32 MiB unique-content limit and object-count limit remain intact; transactionally expired content can be reclaimed on admission pressure.
 
-## 4. Authoritative Network & SSRF Defenses
+The legacy BrokerManager opaque-handle secret resolver refuses operation because caller strings cannot establish independent broker authorization. The actual broker uses exact operation-bound credential authority. The standalone workspace helper also rejects missing registrations and classification/clearance violations; it is not the daemon's identity boundary.
 
-AegisMCP 6.0 implements an authoritative network gateway (`internal/netgateway`) enforcing:
+Broker mode covers supported mediated operations. Unrelated IDE tools, shells, remote-service internals and hostile same-user processes remain outside its isolation boundary. DPAPI encrypts at rest; it does not isolate equivalent users. Job Objects supervise processes and are not a firewall. Enforce is refused even with administrator membership because no verified network filter is installed. [Microsoft AppContainer documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation) describes a possible future boundary, not an implemented feature.
 
-1. **Dial-Time IP Pinning (Anti-DNS Rebinding):**
-   - Resolves hostnames during destination validation and pins the exact IP address.
-   - Custom `DialContext` connects strictly to the validated IP, preventing Time-of-Check to Time-of-Use (TOCTOU) DNS rebinding attacks.
-2. **IPv4-Mapped IPv6 Unmapping:**
-   - Evaluates `netip.Addr.Unmap()` to normalize dual-stack addresses (e.g., `::ffff:127.0.0.1` and `::ffff:169.254.169.254`) to their native IPv4 representation before evaluating loopback, link-local, or private CIDR blocklist.
-3. **Restricted Redirects & Credential Stripping:**
-   - Redirect chain limited to a maximum of 5 hops.
-   - Outbound `Authorization` and `Proxy-Authorization` headers are stripped on redirect hops to prevent credential leakage across origins.
-
----
-
-## 5. Downstream MCP Server Registry & Representative Workers
-
-To safely integrate downstream tools, AegisMCP 6.0 provides:
-
-1. **`ServerRegistry` (`internal/proxy/registry.go`):**
-   - Durable JSON-backed configuration storing registered MCP servers.
-   - Schema fingerprinting (SHA-256) detecting unexpected tool modifications or schema injection.
-   - Resource quotas (max concurrent executions, timeouts).
-2. **Built-in Conconfined Workers (`internal/proxy/builtin_workers.go`):**
-   - **`FilesystemWorker`:** Confined strictly to a specified workspace directory. Path traversal attempts (`..`, alternate drives) fail closed with `PATH_TRAVERSAL_DENIED`.
-   - **`SQLiteWorker`:** Confined strictly to read-only SQL queries (`SELECT`, `PRAGMA`, `EXPLAIN`). Mutation keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`) are rejected with `MUTATION_DENIED`.
-
----
-
-## 6. Protection Boundaries (A–D)
-
-- **Boundary A (Gateway):** Mediates MCP JSON-RPC protocol frames, schema validation, transport-bound context taint, and stdio protocol separation.
-- **Boundary B (Broker):** Mediates DPAPI credentials, request-bound human approvals, and typed provider adapters.
-- **Boundary C (Container / Worker):** Supervises child worker processes and enforces strict argument schema validation and workspace sandboxing.
-- **Boundary D (Host / OS):** Windows Job Objects enforce process tree lifecycle management and clean termination on exit (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+TLS verification remains enabled. Generic transport redirects require independent authorization and environment proxies are disabled. See [Go HTTP transport semantics](https://pkg.go.dev/net/http).

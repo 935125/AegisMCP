@@ -3,6 +3,7 @@ package formal_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"testing"
 )
@@ -74,6 +75,7 @@ type DispatchedOp struct {
 	Workspace    string
 	CredLeased   bool
 	PolicyVer    int
+	ApprovalID   string
 }
 
 func NewInitialState() *ModelState {
@@ -145,6 +147,9 @@ func (s *ModelState) TransformObjects(newObjID, ws string, parentIDs []string) *
 
 // Transition 3: Request & Grant Approval
 func (s *ModelState) CreateAndGrantApproval(challengeID, argsHash string) *ModelState {
+	if _, exists := s.ApprovalStatus[challengeID]; exists {
+		return nil
+	}
 	next := s.Clone()
 	next.ApprovalStatus[challengeID] = ApprovalGranted
 	next.ApprovalBindingHash[challengeID] = argsHash
@@ -159,7 +164,10 @@ func (s *ModelState) Dispatch(opID, capID, tool, argsHash string, objID string, 
 	}
 
 	// Guard 2: Destination clearance >= object classification
-	dataClass := s.ObjectClassification[objID]
+	dataClass, known := s.ObjectClassification[objID]
+	if !known {
+		return nil, fmt.Errorf("GUARD_FAIL: unknown managed object")
+	}
 	if dataClass > destClass {
 		return nil, fmt.Errorf("GUARD_FAIL: destination clearance lower than classification")
 	}
@@ -171,6 +179,9 @@ func (s *ModelState) Dispatch(opID, capID, tool, argsHash string, objID string, 
 
 	// Guard 4: Approval requirement & one-time consumption
 	next := s.Clone()
+	if capID == "cap-write" && challengeID == "" {
+		return nil, fmt.Errorf("GUARD_FAIL: write approval required")
+	}
 	if challengeID != "" {
 		st, exists := next.ApprovalStatus[challengeID]
 		if !exists || st != ApprovalGranted {
@@ -195,6 +206,7 @@ func (s *ModelState) Dispatch(opID, capID, tool, argsHash string, objID string, 
 		Workspace:    ws,
 		CredLeased:   true,
 		PolicyVer:    s.PolicyVersion,
+		ApprovalID:   challengeID,
 	})
 
 	return next, nil
@@ -209,15 +221,14 @@ func TestFormalModelSafetyInvariants(t *testing.T) {
 	seen := make(map[string]bool)
 
 	hashState := func(s *ModelState) string {
-		h := sha256.New()
-		h.Write([]byte(fmt.Sprintf("%d|caps:%d|rev:%d|objs:%d|apprs:%d|dispatched:%d",
-			s.PolicyVersion, len(s.ActiveCapabilities), len(s.RevokedCapabilities),
-			len(s.ObjectClassification), len(s.ApprovalStatus), len(s.DispatchedOps))))
-		for _, op := range s.DispatchedOps {
-			h.Write([]byte(op.OpID + "|" + op.CapabilityID + "|" + op.ArgsHash))
+		encoded, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return hex.EncodeToString(h.Sum(nil))
+		digest := sha256.Sum256(encoded)
+		return hex.EncodeToString(digest[:])
 	}
+	seen[hashState(initial)] = true
 
 	for len(queue) > 0 && exploredStates < 15000 {
 		current := queue[0]
@@ -247,11 +258,14 @@ func TestFormalModelSafetyInvariants(t *testing.T) {
 		}
 
 		// Invariant 4: No approval reuse (Consumed challenges never granted again)
-		for chID, st := range current.ApprovalStatus {
-			if st == ApprovalConsumed {
-				// Assert cannot be consumed again
+		consumptions := make(map[string]int)
+		for _, op := range current.DispatchedOps {
+			if op.ApprovalID != "" {
+				consumptions[op.ApprovalID]++
+				if consumptions[op.ApprovalID] > 1 {
+					t.Fatal("approval reused in dispatch history")
+				}
 			}
-			_ = chID
 		}
 
 		// Invariant 5: No unauthorized credential acquisition
@@ -327,10 +341,22 @@ func TestFormalModelSafetyInvariants(t *testing.T) {
 
 		// Branch E: Attempt Replay (MUST FAIL GUARD)
 		if current.ApprovalStatus["apr-1"] == ApprovalConsumed {
+			if current.CreateAndGrantApproval("apr-1", "canonical_hash_abc") != nil {
+				t.Fatal("consumed approval can be granted again")
+			}
 			_, err := current.Dispatch("op-replay", "cap-write", "issue.create", "canonical_hash_abc", "obj-public", ClassPublic, "ws-1", "apr-1")
 			if err == nil {
 				t.Fatalf("SAFETY MODEL FAILED: Replay of consumed approval succeeded!")
 			}
+		}
+		if _, err := current.Dispatch("op-missing-approval", "cap-write", "issue.create", "canonical_hash_abc", "obj-public", ClassPublic, "ws-1", ""); err == nil {
+			t.Fatal("public write dispatched without approval")
+		}
+		if _, err := current.Dispatch("op-cross-workspace", "cap-read", "read", "canonical_hash_abc", "obj-public", ClassPublic, "ws-2", ""); err == nil {
+			t.Fatal("cross-workspace read dispatched")
+		}
+		if _, err := current.Dispatch("op-unknown-object", "cap-read", "read", "canonical_hash_abc", "missing", ClassPublic, "", ""); err == nil {
+			t.Fatal("unknown object acquired public classification")
 		}
 
 		// Branch F: Attempt Argument Substitution (MUST FAIL GUARD)
@@ -350,6 +376,9 @@ func TestFormalModelSafetyInvariants(t *testing.T) {
 		}
 	}
 
+	if len(queue) != 0 {
+		t.Fatalf("state bound reached with %d unexplored states; verification incomplete", len(queue))
+	}
 	t.Logf("=========================================================================")
 	t.Logf("          AEGISMCP 6.0 EXECUTABLE FORMAL MODEL CHECKER RESULTS           ")
 	t.Logf("=========================================================================")
@@ -362,5 +391,5 @@ func TestFormalModelSafetyInvariants(t *testing.T) {
 	t.Logf("Safety Property 6 (Strict Revocation Boundary):           VERIFIED (0 violations)")
 	t.Logf("Safety Property 7 (Destination Clearance Enforcement):    VERIFIED (0 violations)")
 	t.Logf("Safety Property 8 (Post-Approval Substitution Denied):    VERIFIED (0 violations)")
-	t.Logf("Overall Formal Model Verification Verdict:                VERIFIED")
+	t.Logf("Bounded Go abstraction exhausted its transition graph; this is not a proof of the Go runtime. Independent TLA+/Alloy verification: UNVERIFIED.")
 }
