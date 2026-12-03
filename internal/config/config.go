@@ -38,8 +38,9 @@ type Config struct {
 
 // DemoConfig controls synthetic demo/testing data.
 type DemoConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Label   string `yaml:"label"`
+	Enabled            bool   `yaml:"enabled"`
+	Label              string `yaml:"label"`
+	PersistCredentials bool   `yaml:"persist_credentials"`
 }
 
 // Defaults returns a secure-by-default configuration.
@@ -90,6 +91,9 @@ func Load(path string) (*Config, error) {
 
 // Validate rejects settings that would misrepresent the active trust boundary.
 func (c *Config) Validate() error {
+	if c.Demo.PersistCredentials && !c.Demo.Enabled {
+		return fmt.Errorf("config: persist_credentials requires an explicit synthetic demo")
+	}
 	if c == nil {
 		return fmt.Errorf("config: configuration unavailable")
 	}

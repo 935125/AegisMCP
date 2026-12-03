@@ -2,6 +2,7 @@ package benchmarks_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,10 +77,19 @@ func BenchmarkSyntheticCredentialResolutionScoped(b *testing.B) {
 	if err := credentials.Set("mock-component", "mockapi", "issue.create", "mock-synthetic-component-credential-never-production"); err != nil {
 		b.Fatal(err)
 	}
+	expires := time.Now().Add(time.Hour)
+	if err := credentials.SetAuthority("mock-component", vault.Authority{Principal: "fixture", ContextID: "context", WorkspaceID: "workspace", Tool: "tool", Origin: "mock://component", Resources: []string{"demo/repo"}, ExpiresAt: expires}); err != nil {
+		b.Fatal(err)
+	}
+	meta, err := credentials.GetMetadata("mock-component")
+	if err != nil {
+		b.Fatal(err)
+	}
+	use := vault.CredentialUse{Principal: "fixture", ContextID: "context", WorkspaceID: "workspace", Tool: "tool", Provider: "mockapi", Action: "issue.create", Origin: "mock://component", Resource: "demo/repo", Scope: "issue.create", Version: meta.Version, ExecutionID: "synthetic-component", ArgsDigest: strings.Repeat("a", 64), PolicyVersion: 1, ExpiresAt: expires}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		value, err := credentials.ResolveAuthorized("mock-component", "mockapi", "issue.create")
+		value, err := credentials.ResolveForUse("mock-component", use)
 		if err != nil || value == "" {
 			b.Fatal("synthetic scoped lookup failed")
 		}

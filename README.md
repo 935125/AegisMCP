@@ -1,6 +1,6 @@
-﻿# AegisMCP
+# AegisMCP
 
-A Windows developer runtime for capability authorization, credential brokering, managed information flow, and request-bound human approval in MCP workflows.
+A Windows developer runtime combining capability authorization, provenance-aware information flow, AgentVault credential brokering and mediated provider execution for MCP workflows.
 
 **DEVELOPMENT_BUILD / RELEASE_BLOCKED. Native Enforce is unavailable.** The [independent engineering report](docs/V7_ENGINEERING_REPORT.md) records executed checks, fixes, limitations, and release gates. A passing build does not establish production readiness.
 
@@ -30,6 +30,41 @@ flowchart LR
 ```
 
 Redaction and summarization preserve classification. Raw exposure raises the shared context's taint; restart restores a conservative Restricted exposure checkpoint. Declassification is refused because a complete verified authorization path is not implemented.
+
+## AgentVault credential security
+
+Development milestone: `7.2.0-dev`. AgentVault extends the existing vault, broker, approval engine, audit database and dashboard. Credentials remain within supported trusted execution paths; credential-use authority does not grant credential possession. [Implementation inventory and remaining work](docs/AGENTVAULT.md).
+
+```mermaid
+flowchart LR
+    A[Trusted context] --> B[Policy / IFC / DLP] --> C[Exact human approval]
+    C --> D[AgentVault authority] --> E[Atomic durable intent] --> F[Version-bound resolution] --> G[Typed provider]
+```
+
+```mermaid
+flowchart LR
+    A[Human provisioning] --> B[DPAPI protected current version] --> C[Local rotation] --> D[New credential version]
+    B --> E[Local revocation tombstone]
+    D --> E
+```
+
+```mermaid
+flowchart LR
+    A[Canonical operation] --> B[Policy and credential checks] --> C[Exact approval if required]
+    C --> D[Single-dispatch reservation consumed] --> E[Dispatch] --> F[Reconciled or indeterminate]
+```
+
+```mermaid
+flowchart LR
+    A[Managed data / context exposure] --> B[Information-flow clearance]
+    C[Credential / capability / version] --> D[Credential-use clearance]
+    B --> E[Both required before trusted execution]
+    D --> E
+```
+
+Use `aegis agentvault set`, `authorize`, `rotate` and `revoke` through the human CLI. Provisioning supports hidden Windows console input and bounded redirected stdin. No agent-facing credential retrieval or self-approval is added. Offline rotation/revocation require the daemon stopped. Local revocation does not revoke the provider token remotely.
+
+The AgentVault page shows actual credential versions, authority bindings, local revocation state and durable consumed execution reservations. Reusable grant issuance, configurable multi-use authority, complete credential-expiry metadata and automatic management bearer expiry remain incomplete. DPAPI does not isolate against equivalent-user native processes. Historical credential provenance still blocks publication; native Enforce remains unavailable.
 
 ## Supported operations
 

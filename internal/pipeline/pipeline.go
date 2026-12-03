@@ -302,6 +302,7 @@ func (rm *ReferenceMonitor) execute(ctx context.Context, input *SecurityEnvelope
 	var execErr error
 	var receipt *broker.ExecutionReceipt
 	if prepared != nil {
+		prepared.ParentOperationID = env.OperationID
 		var providerResult *broker.ProviderResult
 		providerResult, execErr = rm.broker.Execute(ctx, prepared)
 		if providerResult != nil {
@@ -356,7 +357,7 @@ func (rm *ReferenceMonitor) execute(ctx context.Context, input *SecurityEnvelope
 			if receipt != nil {
 				transmitted, used = receipt.TransmissionConfirmed, receipt.CredentialUsed
 			}
-			_ = rm.graph.RecordOperation(env, "EXECUTION_FAILED", "Execution did not return a safe result; inspect broker receipts for confirmed execution or unknown outcome", transmitted, used)
+			_ = rm.graph.RecordOperationWithReceipt(env, "EXECUTION_FAILED", "Execution did not return a safe result; inspect broker receipts for confirmed execution or unknown outcome", transmitted, used, receipt)
 		}
 		if rm.audit != nil {
 			outcomeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
@@ -382,7 +383,7 @@ func (rm *ReferenceMonitor) execute(ctx context.Context, input *SecurityEnvelope
 		if receipt != nil {
 			transmitted, used = receipt.TransmissionConfirmed, receipt.CredentialUsed
 		}
-		if err := rm.graph.RecordOperation(env, "ALLOWED", "Executor returned successfully; broker receipts distinguish synthetic and confirmed network operations", transmitted, used); err != nil {
+		if err := rm.graph.RecordOperationWithReceipt(env, "ALLOWED", "Executor returned successfully; broker receipts distinguish synthetic and confirmed network operations", transmitted, used, receipt); err != nil {
 			return nil, fmt.Errorf("pipeline: graph outcome evidence unavailable; do not automatically retry")
 		}
 	}

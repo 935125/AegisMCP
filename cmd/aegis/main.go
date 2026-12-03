@@ -128,7 +128,7 @@ func main() {
 		}
 		fmt.Fprintln(os.Stderr, "Usage: aegis policy [validate <file> | simulate <file> <principal> <tool> <action> <resource>]")
 		os.Exit(1)
-	case "vault":
+	case "vault", "agentvault":
 		if len(os.Args) >= 3 {
 			switch os.Args[2] {
 			case "list":
@@ -137,8 +137,27 @@ func main() {
 			case "set":
 				runVaultSet(os.Args[3:])
 				return
+			case "rotate":
+				if err := storeCredentialMode(os.Args[3:], os.Stdin, true); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				fmt.Println("Credential rotated; obsolete version-bound authority cannot admit new execution.")
+				return
+			case "revoke":
+				if err := revokeCredential(os.Args[3:]); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				return
 			case "authorize":
 				if err := authorizeVault(os.Args[3:]); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+				return
+			case "grants":
+				if err := credentialGrantCommand(os.Args[3:]); err != nil {
 					fmt.Fprintln(os.Stderr, err)
 					os.Exit(1)
 				}
@@ -460,10 +479,9 @@ func runVaultList() {
 		fmt.Fprintf(os.Stderr, "failed to open vault: %v\n", err)
 		os.Exit(1)
 	}
-	meta := v.Metadata()
-	fmt.Printf("DPAPI Vault (%d stored credentials):\n", len(meta))
-	for _, m := range meta {
-		fmt.Printf(" - Alias: %s, Provider: %s, Scope: %s, Created: %s\n", m.Alias, m.Provider, m.Scope, m.CreatedAt.Format(time.RFC3339))
+	if err := writeVaultMetadata(os.Stdout, v); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 
@@ -678,14 +696,16 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	scan := scanner.NewScanner(scanCfg, registry)
 	appr := approval.NewEngine(10 * time.Minute)
 	var credentials *vault.Vault
-	if cfg.Demo.Enabled {
+	if cfg.Demo.Enabled && !cfg.Demo.PersistCredentials {
 		credentials = vault.NewMemoryVault()
-		if err := credentials.Set("mockapi-demo", "mockapi", "document.read,issue.create,document.publish", "mock-token-not-real-do-not-use"); err != nil {
-			return err
-		}
 	} else {
 		credentials, err = vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
 		if err != nil {
+			return err
+		}
+	}
+	if cfg.Demo.Enabled {
+		if err := initializeSyntheticCredential(credentials); err != nil {
 			return err
 		}
 	}
@@ -704,7 +724,7 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 		return err
 	}
 	if cfg.Demo.Enabled {
-		if err := credentials.SetAuthority("mockapi-demo", vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: ac.ExpiresAt}); err != nil {
+		if err := initializeSyntheticAuthority(credentials, ac, cfg.Demo.PersistCredentials); err != nil {
 			return err
 		}
 	}
@@ -763,6 +783,24 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	mux.Handle("/internal/mcp", bridge)
 	mux.Handle("/", mgmt)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 16 * 1024, BaseContext: func(net.Listener) context.Context { return ctx }}
+	// Shutdown must not wait for a peer that connected but never completed
+	// headers. Active operations retain the existing context cancellation and
+	// graceful drain; only unstarted/idle owned connections close immediately.
+	var connectionMu sync.Mutex
+	connections := make(map[net.Conn]http.ConnState)
+	closing := false
+	srv.ConnState = func(conn net.Conn, state http.ConnState) {
+		connectionMu.Lock()
+		defer connectionMu.Unlock()
+		if state == http.StateClosed || state == http.StateHijacked {
+			delete(connections, conn)
+			return
+		}
+		connections[conn] = state
+		if closing && (state == http.StateNew || state == http.StateIdle) {
+			_ = conn.Close()
+		}
+	}
 	if err := audit.Record(ctx, &telemetry.Event{
 		EventType:          telemetry.EventSystemStartup,
 		Principal:          "system",
@@ -787,6 +825,14 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 	}
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
+	connectionMu.Lock()
+	closing = true
+	for conn, state := range connections {
+		if state == http.StateNew || state == http.StateIdle {
+			_ = conn.Close()
+		}
+	}
+	connectionMu.Unlock()
 	if err := srv.Shutdown(shutdown); err != nil {
 		srv.Close()
 		return err

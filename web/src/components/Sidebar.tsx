@@ -52,7 +52,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: <CheckCircle2 className="w-4 h-4" />,
       badge: pendingApprovalsCount > 0 ? pendingApprovalsCount : undefined,
     },
-    { id: 'vault', label: 'Credential Vault', icon: <KeyRound className="w-4 h-4" /> },
+    { id: 'vault', label: 'AgentVault', icon: <KeyRound className="w-4 h-4" /> },
     { id: 'workers', label: 'Worker Isolation', icon: <Boxes className="w-4 h-4" /> },
     { id: 'replay', label: 'Policy Replay', icon: <RotateCcw className="w-4 h-4" /> },
     { id: 'research', label: 'Security Research', icon: <FlaskConical className="w-4 h-4" /> },

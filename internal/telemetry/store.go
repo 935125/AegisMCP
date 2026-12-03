@@ -198,6 +198,13 @@ func (s *Store) migrate() error {
 		binding_json TEXT NOT NULL,
 		binding_hash TEXT NOT NULL
 	);
+	CREATE INDEX IF NOT EXISTS idx_reservation_grant ON execution_reservations(json_extract(binding_json,'$.grant_id'));
+	CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE,
+		applied_at TEXT NOT NULL
+	);
+	INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) VALUES(1,'agentvault_reservation_grant_index',datetime('now'));
 	`)
 	if err != nil {
 		return err

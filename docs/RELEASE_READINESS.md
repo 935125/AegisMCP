@@ -1,4 +1,4 @@
-﻿# Release readiness
+# Release readiness
 
 3 December 2026. **DEVELOPMENT_BUILD / RELEASE_BLOCKED. ENFORCE_UNVERIFIED. Final decision: NO-GO.**
 
@@ -12,11 +12,13 @@ The [engineering report](V7_ENGINEERING_REPORT.md) contains the independent gate
 | Data flow / persistence | Ownership, joins, restart, byte-sharing authority and SQLite durability/recovery controls pass |
 | Credential interface boundary | Full registered-secret controls pass tested cases; partial-fragment exposure and equivalent-user boundary remain limitations |
 | Product demonstration | Genuine official SDK / browser and startup/stop/restart pass; actual Antigravity IDE remains unverified |
-| Workloads | Final broker component matrix: three DLP deadline denials; daemon load retains admission rejections above supported slots |
-| Race | Blocked locally by missing gcc; remote CI race execution not performed |
+| Workloads | Prior failing checkpoints retained; V7.1 completed 2,500/2,500; V7.2 results recorded in the consolidated report |
+| Race | Native Windows race suite now executes with verified portable compiler; latest local result in consolidated report; remote CI remains unexecuted |
 | Secrets | Raw history gate fails on 12 candidates across three commits; owner provenance/rotation resolution outstanding. A separate source checksum candidate is publicly reproducible metadata |
 | Native isolation | Unavailable; no verified WFP/AppContainer/container integration; Enforce activation refuses |
 | Research | Frozen synthetic metrics and bounded model reproduced; blind generalization and independent full-runtime formal proof absent |
 | Publication | Separate confirmation required by the request and historical candidates unresolved; no push or release publication |
 
 Release artifacts carry the actual version, source identity, source inventory and checksum rather than a readiness certification. Local audit/reservation archival, external integrity checkpoints and complete incident lineage remain open engineering work. Passing selected tests does not close these gates.
+
+V7.2 AgentVault remains a development integration. See [the classified backlog](AGENTVAULT.md). Reusable/configurable grants, persistent bearer expiry, complete lifecycle metadata, independent review and comparative research are not all complete.

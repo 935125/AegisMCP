@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ type ProviderResult struct {
 }
 
 type ExecutionReceipt struct {
+	GrantID               string `json:"grant_id,omitempty"`
 	ExecutionID           string `json:"execution_id"`
 	Outcome               string `json:"outcome"`
 	CredentialUsed        bool   `json:"credential_used"`
@@ -59,6 +61,7 @@ type ExecutionReceipt struct {
 }
 
 type ExecuteRequest struct {
+	ParentOperationID    string
 	Principal            string
 	ContextID            string
 	Tool                 string
@@ -293,6 +296,15 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expires) {
 		expires = deadline
 	}
+	if req.CredentialAlias != "" {
+		deadline, err := b.vault.AuthorityDeadline(req.CredentialAlias, credentialVersion)
+		if err != nil {
+			return nil, fmt.Errorf("broker: credential authority unavailable")
+		}
+		if deadline.Before(expires) {
+			expires = deadline
+		}
+	}
 	use := vault.CredentialUse{Principal: req.Principal, ContextID: req.ContextID, WorkspaceID: req.WorkspaceID, Tool: req.Tool, Provider: req.Provider, Action: req.Action,
 		Origin: operation.Origin, Resource: req.Resource, Scope: operation.Scope, Version: credentialVersion, ExecutionID: req.ExecutionID, ArgsDigest: hex.EncodeToString(argsDigest[:]), PolicyVersion: decision.PolicyVersion, ExpiresAt: expires}
 	if req.CredentialAlias != "" {
@@ -303,7 +315,22 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 	reservation := telemetry.Reservation{ExecutionID: req.ExecutionID, ApprovalID: req.ChallengeID, Principal: req.Principal, ContextID: req.ContextID, WorkspaceID: req.WorkspaceID,
 		Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource, Origin: operation.Origin, Path: operation.Path, Method: operation.Method,
 		CredentialAlias: req.CredentialAlias, CredentialScope: operation.Scope, ArgsDigest: use.ArgsDigest, CredentialVersion: credentialVersion, PolicyVersion: decision.PolicyVersion, ExpiresAt: expires}
-	reserve := func() error { return audit.ReserveExecution(ctx, reservation) }
+	reservation.CapabilityID = decision.CapabilityID
+	reservation.ParentOperationID = req.ParentOperationID
+	if req.CredentialAlias != "" {
+		grantID, maxUses, err := b.vault.GrantTerms(req.CredentialAlias, use)
+		if err != nil {
+			return nil, fmt.Errorf("broker: credential grant unavailable")
+		}
+		reservation.GrantID = grantID
+		reservation.GrantMaxUses = maxUses
+	}
+	quotaExhausted := false
+	reserve := func() error {
+		err := audit.ReserveExecution(ctx, reservation)
+		quotaExhausted = errors.Is(err, telemetry.ErrGrantExhausted)
+		return err
+	}
 	if decision.RequiresApproval || req.ChallengeID != "" {
 		if req.ChallengeID == "" {
 			return nil, fmt.Errorf("broker: APPROVAL_REQUIRED")
@@ -317,9 +344,15 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 			WorkspaceID:       req.WorkspaceID, DestinationOrigin: operation.Origin, CredentialScope: operation.Scope,
 		}, reserve)
 		if err != nil {
+			if quotaExhausted {
+				return nil, fmt.Errorf("broker: GRANT_EXHAUSTED")
+			}
 			return nil, fmt.Errorf("broker: approval verification failed")
 		}
 	} else if err := reserve(); err != nil {
+		if quotaExhausted {
+			return nil, fmt.Errorf("broker: GRANT_EXHAUSTED")
+		}
 		return nil, fmt.Errorf("broker: execution reservation denied")
 	}
 	intentID := req.ExecutionID
@@ -355,7 +388,7 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		if dispatched {
 			outcome = "INDETERMINATE"
 		}
-		return &ProviderResult{Receipt: &ExecutionReceipt{ExecutionID: intentID, Outcome: outcome, CredentialUsed: credential != "", Origin: operation.Origin}}, fmt.Errorf("broker: %s", reason)
+		return &ProviderResult{Receipt: &ExecutionReceipt{ExecutionID: intentID, GrantID: reservation.GrantID, Outcome: outcome, CredentialUsed: credential != "", Origin: operation.Origin}}, fmt.Errorf("broker: %s", reason)
 	}
 	if req.CredentialAlias != "" {
 		credential, err = b.vault.ResolveForUse(req.CredentialAlias, use)
@@ -402,7 +435,7 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		_ = finish("FAILED")
 		return failure("provider rejected execution", true)
 	}
-	result.Receipt = &ExecutionReceipt{ExecutionID: intentID, Outcome: "CONFIRMED", CredentialUsed: credential != "", TransmissionConfirmed: strings.HasPrefix(operation.Origin, "https://") && !result.Mock, Origin: operation.Origin}
+	result.Receipt = &ExecutionReceipt{ExecutionID: intentID, GrantID: reservation.GrantID, Outcome: "CONFIRMED", CredentialUsed: credential != "", TransmissionConfirmed: strings.HasPrefix(operation.Origin, "https://") && !result.Mock, Origin: operation.Origin}
 	withhold := func(reason string) (*ProviderResult, error) {
 		result.Data = nil
 		return result, fmt.Errorf("broker: %s; execution confirmed, do not retry", reason)

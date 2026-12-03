@@ -60,3 +60,8 @@ The legacy BrokerManager opaque-handle secret resolver refuses operation because
 Broker mode covers supported mediated operations. Unrelated IDE tools, shells, remote-service internals and hostile same-user processes remain outside its isolation boundary. DPAPI encrypts at rest; it does not isolate equivalent users. Job Objects supervise processes and are not a firewall. Enforce is refused even with administrator membership because no verified network filter is installed. [Microsoft AppContainer documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation) describes a possible future boundary, not an implemented feature.
 
 TLS verification remains enabled. Generic transport redirects require independent authorization and environment proxies are disabled. See [Go HTTP transport semantics](https://pkg.go.dev/net/http).
+
+
+## V7.2 update
+
+AgentVault reuses the existing production call graph and database. See [AGENTVAULT.md](AGENTVAULT.md) for current authority, private storage, lifecycle, consumed reservation and dashboard behavior.

@@ -20,3 +20,8 @@ Trusted components are the installed executable and its Go adapters, reviewed po
 | Local state replacement | Local hash/DPAPI binding detects supported corruption cases; replacing all state/checkpoints under equivalent-user authority is outside the claimed integrity boundary |
 
 The actual reference-monitor, broker and worker call graph is described in [ARCHITECTURE.md](ARCHITECTURE.md). [The engineering report](V7_ENGINEERING_REPORT.md) separates tested properties from unverified deployment assumptions. SDK interoperability does not establish actual Antigravity execution, and a bounded abstract model is not verification of the whole program.
+
+
+## V7.2 update
+
+AgentVault does not expand the OS threat boundary. Existing insecure credential files are refused, legacy incomplete retrieval APIs deny, and local revocation does not revoke a provider token. Remaining authority/session limitations are listed in [AGENTVAULT.md](AGENTVAULT.md).

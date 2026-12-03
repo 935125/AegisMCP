@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/intern_ali/aegismcp/internal/broker"
 	"github.com/intern_ali/aegismcp/internal/identity"
 )
 
@@ -274,6 +275,10 @@ func (g *SecurityGraph) AttachStore(db *sql.DB) error {
 
 // RecordOperation records all causal nodes and edges for an authorized or denied operation envelope.
 func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, reason string, transmitted, credAccessed bool) error {
+	return g.RecordOperationWithReceipt(env, decisionCode, reason, transmitted, credAccessed, nil)
+}
+
+func (g *SecurityGraph) RecordOperationWithReceipt(env *SecurityEnvelope, decisionCode, reason string, transmitted, credAccessed bool, receipt *broker.ExecutionReceipt) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -332,6 +337,10 @@ func (g *SecurityGraph) RecordOperation(env *SecurityEnvelope, decisionCode, rea
 			"argument_bytes":        len(env.CanonicalArgs),
 			"classification":        env.EffectiveClassification.String(),
 		},
+	}
+	if receipt != nil && receipt.ExecutionID != "" {
+		toolNode.Metadata["broker_execution_id"] = receipt.ExecutionID
+		toolNode.Metadata["credential_grant_id"] = receipt.GrantID
 	}
 	newNodes = append(newNodes, toolNode)
 

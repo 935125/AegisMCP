@@ -4,6 +4,8 @@ import {
   ApprovalChallenge,
   PolicyData,
   CredentialMetadata,
+  CredentialGrant,
+  ExecutionAuthority,
   ProvenanceObject,
   CausalGraph,
   IncidentTrace,
@@ -74,7 +76,10 @@ export const api = {
   getProvenance: (id: string) =>
     fetchWithAuth<{ objects: ProvenanceObject[]; count: number }>(`/api/v1/provenance/${id}`),
   getVaultMetadata: () =>
-    fetchWithAuth<{ credentials: CredentialMetadata[]; count: number; note: string }>('/api/v1/vault'),
+    fetchWithAuth<{ credentials: CredentialMetadata[]; count: number; note: string;storage:string }>('/api/v1/vault'),
+  getExecutionAuthorities: () => fetchWithAuth<{authorities:ExecutionAuthority[];note:string}>('/api/v1/agentvault/authorities'),
+  getCredentialGrants: () => fetchWithAuth<{grants:CredentialGrant[];note:string}>('/api/v1/agentvault/grants'),
+  revokeCredentialGrant: (grant_id:string) => fetchWithAuth<{status:string}>('/api/v1/agentvault/grants/revoke',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({grant_id})}),
 };
 
 export interface ReplayReport {

@@ -107,6 +107,16 @@ export interface PolicyData {
 }
 
 export interface CredentialMetadata {
+	principal?:string;
+	tool?:string;
+	grant_id?:string;
+	max_uses:number;
+	version: number;
+	workspace_id?: string;
+	origin?: string;
+	authority_expires_at?: string;
+	revoked: boolean;
+	resources?: string[];
   alias: string;
   provider: string;
   scope: string;
@@ -114,6 +124,17 @@ export interface CredentialMetadata {
   last_used_at?: string;
   rotation_status: string;
   available: boolean;
+}
+
+export interface CredentialGrant extends CredentialMetadata {used:number;remaining:number|null;active:boolean}
+
+export interface ExecutionAuthority {
+	parent_operation_id?:string;
+	capability_id?:string;
+  execution_id: string; principal: string; workspace_id: string;
+  credential_alias?: string; credential_version: number; policy_version: number;
+  provider: string; action: string; resource: string; origin: string;
+  expires_at: string; outcome: string; remaining_uses: number;
 }
 
 export interface ProvenanceObject {

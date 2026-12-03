@@ -91,6 +91,65 @@ func TestCredentialCLIProvisionsSelectedVaultFromStdin(t *testing.T) {
 	}
 }
 
+func TestAgentVaultOfflineRotationAndRevocation(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI requires Windows")
+	}
+	cfg, stop := serviceFixture(t)
+	stop()
+	cfg.Demo.Enabled = false
+	raw, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--config", path, "fixture", "github", "repository.read"}
+	if err := storeCredential(args, strings.NewReader("MOCK_ROTATION_INITIAL_NONFUNCTIONAL")); err != nil {
+		t.Fatal(err)
+	}
+	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := v.GetMetadata("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeCredentialMode(args, strings.NewReader("MOCK_ROTATION_REPLACEMENT_NONFUNCTIONAL"), true); err != nil {
+		t.Fatal(err)
+	}
+	v, err = vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := v.GetMetadata("fixture")
+	if err != nil || second.Version <= first.Version {
+		t.Fatal("rotation did not persist a newer version")
+	}
+	bad := append([]string(nil), args...)
+	bad[len(bad)-1] = "issue.create"
+	if err := storeCredentialMode(bad, strings.NewReader("MOCK_SCOPE_SUBSTITUTION_NONFUNCTIONAL"), true); err == nil {
+		t.Fatal("rotation expanded scope")
+	}
+	if err := revokeCredential([]string{"--config", path, "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	v, err = vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := v.Inventory()
+	if len(rows) != 1 || !rows[0].Revoked || rows[0].Version <= second.Version {
+		t.Fatal("revocation did not persist")
+	}
+	if v.ResolutionCount() != 0 {
+		t.Fatal("lifecycle command resolved a secret")
+	}
+}
+
 func TestBrokerModeDoesNotInterceptUnmediatedHTTPClient(t *testing.T) {
 	_, stop := serviceFixture(t)
 	defer stop()

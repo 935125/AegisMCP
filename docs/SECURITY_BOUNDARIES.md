@@ -28,3 +28,8 @@ Controlled tests use loopback DNS/HTTP/TLS fixtures. Production rejects private 
 Windows runtime directories and newly created role tokens use current-user/SYSTEM access lists. Existing broad-access runtime directories containing tokens are refused without deleting or silently adopting the old credentials. Use fresh private state and rotate previously exposed role credentials; tightening permissions cannot establish that old state was never accessed. Equivalent-user and administrator processes remain outside this protection.
 
 Management/agent bearer tokens persist until explicitly rotated; they have no automatic session expiry. The frontend keeps its token in memory, but closing a tab does not revoke that token. Credential-grant expiry and authorization-context expiry are separate controls.
+
+
+## V7.2 update
+
+V7.2 AgentVault: complete operation authority remains necessary for trusted retrieval; legacy retrieval APIs now refuse. Hidden-echo console input is implemented but actual interactive console verification remains manual. No separate reusable grant engine or same-user isolation is claimed. See [AGENTVAULT.md](AGENTVAULT.md).

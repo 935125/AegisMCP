@@ -26,6 +26,10 @@ try {
     $arguments += './...'
     & $GoPath @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Backend tests failed.' }
+    # Timing availability is measured without race instrumentation. Functional
+    # timeout behavior remains tested with a deterministic clock in both suites.
+    & $GoPath test '-run=^$' '-bench=^BenchmarkLargeJSONDefaultDeadline$' '-benchtime=20x' ./internal/scanner
+    if ($LASTEXITCODE -ne 0) { throw 'DLP wall-clock availability verification failed.' }
     & $GoPath vet ./...
     if ($LASTEXITCODE -ne 0) { throw 'Backend vet failed.' }
     if (-not $SkipFrontend) {

@@ -16,6 +16,7 @@ let stateDir: string;
 let stderr = '';
 const binary = process.env.AEGIS_E2E_BINARY || resolve('../bin/aegis.exe');
 const screenshots = resolve('../artifacts/verification/screenshots');
+const mockVaultCredential = 'MOCK_AGENTVAULT_BROWSER_NONFUNCTIONAL';
 
 async function startService() {
   service = spawn(binary, ['daemon', '--config', configPath], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
@@ -40,6 +41,7 @@ async function connectClient() {
 }
 async function tool(name: string, args: Record<string, unknown>) {
   const result = await client.callTool({ name, arguments: args });
+  if (JSON.stringify(result).includes(mockVaultCredential)) throw new Error('MCP response exposed a protected synthetic credential');
   return result as { isError?: boolean; structuredContent?: Record<string, any>; content: Array<{ type: string; text?: string }> };
 }
 async function authenticate(page: import('@playwright/test').Page) {
@@ -60,7 +62,10 @@ test.beforeAll(async () => {
   const port = await new Promise<number>(resolve => { const server = createServer(); server.listen(0, '127.0.0.1', () => { const address = server.address() as { port: number }; server.close(() => resolve(address.port)); }); });
   baseURL = `http://127.0.0.1:${port}`;
   configPath = resolve(stateDir, 'aegis.yaml');
-  await writeFile(configPath, `version: 1\nmode: broker\nmanagement_addr: 127.0.0.1\nmanagement_port: ${port}\ndata_dir: ${JSON.stringify(stateDir)}\ndatabase_path: ${JSON.stringify(resolve(stateDir, 'audit.db'))}\npolicy_file: ${JSON.stringify(resolve(stateDir, 'policy.yaml'))}\nmax_payload_bytes: 1048576\ndemo:\n  enabled: true\n  label: SYNTHETIC\n`);
+  await writeFile(configPath, `version: 1\nmode: broker\nmanagement_addr: 127.0.0.1\nmanagement_port: ${port}\ndata_dir: ${JSON.stringify(stateDir)}\ndatabase_path: ${JSON.stringify(resolve(stateDir, 'audit.db'))}\npolicy_file: ${JSON.stringify(resolve(stateDir, 'policy.yaml'))}\nmax_payload_bytes: 1048576\ndemo:\n  enabled: true\n  persist_credentials: true\n  label: SYNTHETIC\n`);
+  execFileSync(binary, ['agentvault', 'set', '--config', configPath, 'mockapi-demo', 'mockapi', 'document.read,issue.create,document.publish'], { input: mockVaultCredential, windowsHide: true, timeout: 10000 });
+  const encryptedIndex = await readFile(resolve(stateDir, 'vault/vault.json'), 'utf8');
+  if (encryptedIndex.includes(mockVaultCredential) || !encryptedIndex.includes('encrypted_b64')) throw new Error('Synthetic credential was not stored in the protected vault');
   await startService();
   admin = (await readFile(resolve(stateDir, 'mgmt.token'), 'utf8')).trim();
   await connectClient();
@@ -89,6 +94,8 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   expect(publicRead.isError).not.toBe(true);
   expect(publicRead.structuredContent?.content).toBeUndefined();
   const handle = publicRead.structuredContent!.handle;
+  const installGrant = await request.post(baseURL + '/api/v1/vault/authority', { headers: { Authorization: 'Bearer ' + admin }, data: { alias: 'mockapi-demo', tool: 'aegis_publish_issue', origin: 'mock://mockapi', resources: ['demo/repo'], expires_at: new Date(Date.now() + 3600000).toISOString(), max_uses: 2 } });
+  expect(installGrant.status()).toBe(200);
   const pending = await tool('aegis_publish_issue', { handle, destination: 'demo/repo' });
   expect(pending.structuredContent?.status).toBe('approval_required');
 
@@ -100,6 +107,22 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   const exact = { handle, destination: 'demo/repo', challenge_id: pending.structuredContent!.challenge_id };
   expect((await tool('aegis_publish_issue', exact)).structuredContent?.status).toBe('published');
   expect((await tool('aegis_publish_issue', exact)).isError).toBe(true);
+  const second = await tool('aegis_publish_issue', { handle, destination: 'demo/repo' });
+  expect((await request.post(`${baseURL}/api/v1/approvals/${second.structuredContent!.challenge_id}/approve`, {headers:{Authorization:'Bearer '+admin}})).status()).toBe(200);
+  expect((await tool('aegis_publish_issue', {handle,destination:'demo/repo',challenge_id:second.structuredContent!.challenge_id})).structuredContent?.status).toBe('published');
+  const third = await tool('aegis_publish_issue', { handle, destination: 'demo/repo' });
+  expect((await request.post(`${baseURL}/api/v1/approvals/${third.structuredContent!.challenge_id}/approve`, {headers:{Authorization:'Bearer '+admin}})).status()).toBe(200);
+  const observedEffects = async () => {
+    const response = await request.get(baseURL + '/api/v1/events?limit=100', {headers:{Authorization:'Bearer '+admin}});
+    expect(response.status()).toBe(200);
+    const events = (await response.json()).events as Array<{decision_code:string}>;
+    return {acquisitions:events.filter(e=>e.decision_code==='CREDENTIAL_ACQUIRED').length,dispatchMarkers:events.filter(e=>e.decision_code==='DISPATCH_STARTED').length};
+  };
+  const beforeExhausted=await observedEffects();
+  expect(beforeExhausted.acquisitions).toBe(2);
+  const exhausted=await tool('aegis_publish_issue', {handle,destination:'demo/repo',challenge_id:third.structuredContent!.challenge_id});
+  expect(exhausted.isError).toBe(true);
+  expect(await observedEffects()).toEqual(beforeExhausted);
   await page.screenshot({ path: resolve(screenshots, '02-approval.png'), fullPage: true });
 
   const confidential = await tool('aegis_read_document', { resource: 'demo/confidential-document' });
@@ -141,9 +164,22 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   await tool('aegis_read_document', { resource: 'demo/confidential-document', expose_raw: true });
   expect((await tool('aegis_publish_issue', { content: 'paraphrased unmanaged output', destination: 'demo/repo', session_id: 'invented-context' })).isError).toBe(true);
 
-  for (const label of ['Overview', 'Live Events', 'Credential Vault', 'Worker Isolation', 'Diagnostics & Settings']) {
+  for (const label of ['Overview', 'Live Events', 'AgentVault', 'Worker Isolation', 'Diagnostics & Settings']) {
     await page.getByRole('button', { name: label, exact: true }).click();
     await expect(page.locator('main h1').first()).toBeVisible().catch(async () => { await expect(page.locator('main')).toContainText('AegisMCP'); });
+    if (label === 'AgentVault') {
+      await expect(page.getByText('DPAPI', {exact:true})).toBeVisible();
+      const inventory = page.getByRole('table', { name: 'AgentVault credential inventory' });
+      await expect(inventory).toContainText('mockapi-demo');
+      await expect(inventory).toContainText('workspace-default');
+      await expect(inventory).toContainText('mock://mockapi');
+      await expect(page.getByText('Authority configured', { exact: true })).toBeVisible();
+      await expect(page.getByRole('table',{name:'AgentVault execution authority'})).toContainText('mockapi-demo');
+      await expect(page.getByRole('table',{name:'AgentVault credential grants'})).toContainText('Expired or exhausted');
+      await page.screenshot({ path: resolve(screenshots, '07-agentvault.png'), fullPage: true });
+      await page.getByRole('button',{name:'Revoke grant',exact:true}).click();
+      await expect(page.getByText('No identified credential-use grants.',{exact:false})).toBeVisible();
+    }
     if (label === 'Worker Isolation') {
       await expect(page.getByLabel('Active MCP inventory')).toContainText('aegis_github');
       await expect(page.getByText('Container isolation specification (not activated)', { exact: true })).toBeVisible();
@@ -169,6 +205,8 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   await client.close(); await stopService(); await startService(); await connectClient();
   const afterRestart = await tool('aegis_security_status', {});
   expect(afterRestart.structuredContent?.taint).toBe('restricted');
+  const grantState=await request.get(baseURL+'/api/v1/agentvault/grants',{headers:{Authorization:'Bearer '+admin}});
+  expect((await grantState.json()).grants).toHaveLength(0);
   const events = await request.get(baseURL + '/api/v1/events', { headers: { Authorization: 'Bearer ' + admin } });
   expect((await events.json()).count).toBeGreaterThan(10);
   const persistedGraph = await request.get(baseURL + '/api/v1/graph', { headers: { Authorization: 'Bearer ' + admin } });

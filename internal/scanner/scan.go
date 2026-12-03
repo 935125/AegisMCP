@@ -15,6 +15,7 @@ import (
 // or consuming CPU. Deadlines are cooperative between bounded operations, not
 // a hard real-time scheduling guarantee. All nested decoders share one budget.
 type scanState struct {
+	now             func() time.Time
 	deadline        time.Time
 	work            int64
 	decoded         int
@@ -37,7 +38,7 @@ func (s *scanState) remember(candidate string, flag uint8) {
 
 func (s *scanState) charge(n int) bool {
 	s.work -= int64(n)
-	return s.work >= 0 && time.Now().Before(s.deadline)
+	return s.work >= 0 && s.now().Before(s.deadline)
 }
 
 func unknown(reason string) ScanResult {
@@ -64,7 +65,7 @@ func (s *Scanner) Scan(payload string) ScanResult {
 	if !healthy {
 		return unknown("DLP registry is unavailable.")
 	}
-	state := &scanState{deadline: time.Now().Add(s.cfg.ScanTimeout), work: s.cfg.MaxWorkBytes, decoded: s.cfg.MaxDecodeBytes, registryVersion: version, checked: make(map[string]uint8, 64)}
+	state := &scanState{now: s.now, deadline: s.now().Add(s.cfg.ScanTimeout), work: s.cfg.MaxWorkBytes, decoded: s.cfg.MaxDecodeBytes, registryVersion: version, checked: make(map[string]uint8, 64)}
 	result := s.scanPayload(payload, s.cfg.MaxDecodeDepth, state)
 	s.registry.mu.RLock()
 	unchanged := !s.registry.invalid && s.registry.version == state.registryVersion

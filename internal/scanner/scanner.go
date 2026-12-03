@@ -278,6 +278,9 @@ func DefaultConfig() *Config {
 
 // Scanner performs bounded deterministic DLP scanning.
 type Scanner struct {
+	// Production always uses time.Now. Package tests can control elapsed time
+	// without making race-instrumentation overhead a functional assertion.
+	now           func() time.Time
 	cfg           *Config
 	registry      *Registry
 	invalidConfig bool
@@ -298,7 +301,7 @@ func NewScanner(cfg *Config, reg *Registry) *Scanner {
 	// Sub-millisecond wall deadlines are unsupported across Windows clock
 	// resolutions. Refuse them rather than advertise a precision we cannot enforce.
 	invalid := copy.MaxPayloadBytes <= 0 || copy.MaxPayloadBytes > 8*1024*1024 || copy.MaxDecodeDepth < 0 || copy.MaxDecodeDepth > 8 || copy.MaxDecodeBytes <= 0 || copy.MaxDecodeBytes > 16*1024*1024 || copy.ScanTimeout < time.Millisecond || copy.ScanTimeout > 5*time.Second || copy.MaxWorkBytes <= 0 || copy.MaxWorkBytes > 128*1024*1024
-	return &Scanner{cfg: &copy, registry: reg, invalidConfig: invalid}
+	return &Scanner{cfg: &copy, registry: reg, invalidConfig: invalid, now: time.Now}
 }
 
 // ---- Helpers ---------------------------------------------------------------

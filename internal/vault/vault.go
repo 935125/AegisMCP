@@ -16,24 +16,62 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/intern_ali/aegismcp/internal/dpapi"
+	"github.com/intern_ali/aegismcp/internal/localipc"
 	"github.com/intern_ali/aegismcp/internal/scanner"
 )
 
 // CredentialMetadata describes a stored credential without exposing its value.
 type CredentialMetadata struct {
-	Alias          string     `json:"alias"`
-	Provider       string     `json:"provider"`
-	Scope          string     `json:"scope"`
-	CreatedAt      time.Time  `json:"created_at"`
-	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
-	RotationStatus string     `json:"rotation_status"`
-	Available      bool       `json:"available"`
-	Version        uint64     `json:"version"`
+	Principal          string     `json:"principal,omitempty"`
+	Tool               string     `json:"tool,omitempty"`
+	GrantID            string     `json:"grant_id,omitempty"`
+	MaxUses            int        `json:"max_uses"`
+	Alias              string     `json:"alias"`
+	Provider           string     `json:"provider"`
+	Scope              string     `json:"scope"`
+	CreatedAt          time.Time  `json:"created_at"`
+	LastUsedAt         *time.Time `json:"last_used_at,omitempty"`
+	RotationStatus     string     `json:"rotation_status"`
+	Available          bool       `json:"available"`
+	Version            uint64     `json:"version"`
+	WorkspaceID        string     `json:"workspace_id,omitempty"`
+	Origin             string     `json:"origin,omitempty"`
+	AuthorityExpiresAt *time.Time `json:"authority_expires_at,omitempty"`
+	Revoked            bool       `json:"revoked"`
+	Resources          []string   `json:"resources,omitempty"`
+}
+
+// Inventory includes local revocation tombstones for authenticated human
+// administration. It never resolves or returns credential material.
+func (v *Vault) Inventory() []CredentialMetadata {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	result := make([]CredentialMetadata, 0, len(v.entries))
+	for _, e := range v.entries {
+		m := CredentialMetadata{Alias: e.Alias, Provider: e.Provider, Scope: e.Scope, CreatedAt: e.CreatedAt, Version: entryVersion(e), Revoked: e.Revoked, Available: !e.Revoked, RotationStatus: "not recorded"}
+		if e.LastUsedAt != nil {
+			at := *e.LastUsedAt
+			m.LastUsedAt = &at
+		}
+		if e.Authority != nil {
+			a := e.Authority
+			m.Principal = a.Principal
+			m.Tool = a.Tool
+			m.GrantID = a.GrantID
+			m.MaxUses = a.MaxUses
+			m.WorkspaceID = a.WorkspaceID
+			m.Origin = a.Origin
+			m.Resources = append([]string(nil), a.Resources...)
+			expiry := a.ExpiresAt
+			m.AuthorityExpiresAt = &expiry
+		}
+		result = append(result, m)
+	}
+	return result
 }
 
 // entry is the internal encrypted storage record.
@@ -60,10 +98,31 @@ type Vault struct {
 	registry    *scanner.Registry
 }
 
+func (v *Vault) StorageMode() string {
+	if v == nil {
+		return "unavailable"
+	}
+	if v.memMode {
+		return "synthetic-memory"
+	}
+	return "DPAPI"
+}
+
 // NewVault creates a disk-backed, DPAPI-encrypted vault in the given data directory.
 func NewVault(dataDir string) (*Vault, error) {
-	if err := os.MkdirAll(dataDir, 0700); err != nil {
-		return nil, fmt.Errorf("vault: create data dir: %w", err)
+	// Existing credential state must already be private. Hardening an exposed
+	// index cannot establish that its authority metadata was never modified.
+	_, statErr := os.Lstat(filepath.Join(dataDir, "vault.json"))
+	var permissionErr error
+	if statErr == nil {
+		permissionErr = localipc.CheckPrivateDir(dataDir)
+	} else if os.IsNotExist(statErr) {
+		permissionErr = localipc.EnsurePrivateDir(dataDir)
+	} else {
+		return nil, fmt.Errorf("vault: state unavailable")
+	}
+	if permissionErr != nil {
+		return nil, fmt.Errorf("vault: private credential state required: %w", permissionErr)
 	}
 	v := &Vault{
 		entries: make(map[string]*entry),
@@ -266,46 +325,17 @@ func (v *Vault) Set(alias, provider, scope, secretValue string) error {
 	return nil
 }
 
-// ResolveSecret retrieves the plaintext secret value for the given alias.
-// This method must only be called by the Trusted Broker after independent
-// authorization re-verification. It MUST NOT be accessible via any MCP tool.
+// Legacy retrieval APIs cannot express complete operation authority. Keep their
+// signatures for source compatibility, but fail closed without touching storage.
+// Trusted execution must use ResolveForUse after broker reservation and intent.
 func (v *Vault) ResolveSecret(alias string) (string, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.resolveLocked(alias)
+	return "", fmt.Errorf("BROKER_AUTHORITY_REQUIRED: complete operation authority required")
 }
-
-// ResolveAuthorized atomically verifies credential provider and action scope
-// before retrieval, including when a credential is rotated concurrently.
-// Scopes are exact action names separated by spaces or commas; '*' is explicit.
 func (v *Vault) ResolveAuthorized(alias, provider, action string) (string, error) {
-	return v.resolveAuthorizedVersion(alias, provider, action, 0)
+	return "", fmt.Errorf("BROKER_AUTHORITY_REQUIRED: complete operation authority required")
 }
-
 func (v *Vault) ResolveAuthorizedVersion(alias, provider, action string, version uint64) (string, error) {
-	if version == 0 {
-		return "", fmt.Errorf("vault: credential version required")
-	}
-	return v.resolveAuthorizedVersion(alias, provider, action, version)
-}
-
-func (v *Vault) resolveAuthorizedVersion(alias, provider, action string, version uint64) (string, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	e, ok := v.entries[alias]
-	if !ok || e.Revoked || e.Provider != provider || version != 0 && entryVersion(e) != version {
-		return "", fmt.Errorf("vault: credential provider scope denied")
-	}
-	allowed := false
-	for _, scope := range strings.FieldsFunc(e.Scope, func(r rune) bool { return r == ',' || r == ' ' }) {
-		if scope == action || scope == "*" {
-			allowed = true
-		}
-	}
-	if !allowed {
-		return "", fmt.Errorf("vault: credential action scope denied")
-	}
-	return v.resolveLocked(alias)
+	return "", fmt.Errorf("BROKER_AUTHORITY_REQUIRED: complete operation authority required")
 }
 
 // ResolutionCount exposes only a count for security side-effect verification.
@@ -338,6 +368,7 @@ func (v *Vault) resolveLocked(alias string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("vault: DPAPI decrypt failed for alias %q: %w", alias, err)
 	}
+	defer clear(plaintext)
 	now := time.Now()
 	previous := e.LastUsedAt
 	e.LastUsedAt = &now
@@ -455,16 +486,31 @@ func (v *Vault) save() error {
 	if err != nil {
 		return fmt.Errorf("vault: marshal: %w", err)
 	}
-	tmp := v.vaultFilePath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
+	if len(data) > 8<<20 {
+		return fmt.Errorf("vault: credential index capacity exceeded")
+	}
+	file, err := os.CreateTemp(v.dataDir, ".vault-*.tmp")
+	if err != nil {
+		return fmt.Errorf("vault: private temporary file unavailable")
+	}
+	tmp := file.Name()
+	defer os.Remove(tmp)
+	defer file.Close()
+	if _, err := file.Write(data); err != nil {
 		return fmt.Errorf("vault: write temp: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("vault: persistence sync failed")
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("vault: persistence close failed")
 	}
 	return os.Rename(tmp, v.vaultFilePath())
 }
 
 // load reads existing vault entries from disk.
 func (v *Vault) load() error {
-	file, err := os.Open(v.vaultFilePath())
+	file, err := localipc.OpenPrivateFile(v.vaultFilePath())
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -484,6 +530,12 @@ func (v *Vault) load() error {
 		return fmt.Errorf("vault: credential index capacity exceeded")
 	}
 	for _, e := range entries {
+		if e != nil && e.Authority != nil {
+			a := e.Authority
+			if a.MaxUses < 0 || a.MaxUses > 10000 || len(a.GrantID) > 64 || (a.MaxUses > 0 && a.GrantID == "") {
+				return fmt.Errorf("vault: invalid persisted grant constraints")
+			}
+		}
 		if e == nil || !safeName(e.Alias) || !safeName(e.Provider) || (!e.Revoked && e.EncryptedB64 == "") || len(e.EncryptedB64) > 128<<10 || len(e.Scope) > 4096 {
 			return fmt.Errorf("vault: invalid credential index entry")
 		}

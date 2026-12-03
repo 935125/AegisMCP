@@ -75,3 +75,8 @@ node scripts/full-app-performance.mjs
 ```
 
 The script checks binary/manifest agreement and uses fresh synthetic state. Reports preserve failures. Stage-level attribution, a real external baseline, complete process-tree CPU/RSS, queue-depth instrumentation and production latency distributions remain unmeasured.
+
+
+## V7.2 update
+
+V7.2 retains the original 1 MiB/100 ms wall-clock expectation in BenchmarkLargeJSONDefaultDeadline, executed separately without race instrumentation. Functional timeout logic uses deterministic clock injection while all payload/matching/budget assertions remain. Initial ordinary measurement: 23.856 ms/op, 43.95 MB/s, 6,301,488 allocated B/op, 65 allocs/op over 20 iterations. This is a local scanner measurement, not external network throughput or a measured causal speedup.

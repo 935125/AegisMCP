@@ -40,6 +40,23 @@ jobs:
       - name: Deterministic local daemon and MCP demonstration
         shell: pwsh
         run: ./scripts/Demo-Aegis.ps1
+      - name: Native Windows race verification with portable compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compilerRoot = Join-Path $env:RUNNER_TEMP 'aegis-race-compiler'
+          New-Item -ItemType Directory -Force $compilerRoot | Out-Null
+          $archive = Join-Path $compilerRoot 'compiler.zip'
+          Invoke-WebRequest 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158') { throw 'Compiler checksum mismatch' }
+          tar -xf $archive -C $compilerRoot
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler extraction failed' }
+          $compilerBin = Join-Path $compilerRoot 'llvm-mingw-20261202-ucrt-x86_64/bin'
+          $env:CC = Join-Path $compilerBin 'clang.exe'
+          $env:PATH = "$compilerBin;$env:PATH"
+          $env:CGO_ENABLED = '1'
+          go test -race -count=1 -timeout 180s ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows race suite failed' }
       - name: Dependency audit
         working-directory: web
         run: npm audit --audit-level=moderate

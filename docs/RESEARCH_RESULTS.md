@@ -29,3 +29,8 @@ Precision/recall/F1 here describe the frozen synthetic detector experiment only.
 OPA documents external authorization with Envoy; Envoy describes enforcing external authorization decisions on HTTP requests. AegisMCP combines its own application-level decision pipeline with managed provenance and operation-bound credential use. These are different integration boundaries; no comparative security or performance superiority was experimentally established. [OPA integration](https://www.openpolicyagent.org/docs/envoy-introduction), [Envoy external authorization](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/security/ext_authz_filter).
 
 MCP tool discovery/execution specifies an interoperability interface, not interception of unrelated IDE activity. AegisMCP's legacy protocol support and authenticated local bridge must be assessed separately from OS isolation. [MCP tools specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools).
+
+
+## V7.2 update
+
+V7.2 adds a separate self-authored 300-sample, three-partition evaluation with frozen hashes. It is not externally independent. Confirmed held-out detection: TP40 FP0 TN40 FN20; blocking and heuristic classifications are separate. Wilson intervals, per-category results, allocation and timing measurements are in artifacts/v7.2/dlp-evaluation-final.json. No detection changes were tuned to the held-out results. A-F integrated comparative baselines remain unexecuted.

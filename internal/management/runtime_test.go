@@ -40,6 +40,9 @@ func TestAuthorityAdministrationUsesTrustedContextAndSeparateScope(t *testing.T)
 	if request("synthetic-admin-fixture", body) != 200 {
 		t.Fatal("authorized human could not install authority")
 	}
+	if rows := s.v.Inventory(); len(rows) != 1 || rows[0].MaxUses != 1 || rows[0].GrantID == "" {
+		t.Fatal("new human authority did not default to an identified single-use grant")
+	}
 	if s.v.ResolutionCount() != 0 {
 		t.Fatal("authority administration resolved a credential")
 	}

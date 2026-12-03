@@ -113,6 +113,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/provenance/", s.auth(s.handleProvenanceLookup))
 	s.mux.HandleFunc("/api/v1/metrics", s.auth(s.handleMetrics))
 	s.mux.HandleFunc("/api/v1/vault", s.auth(s.handleVaultMetadata))
+	s.mux.HandleFunc("/api/v1/agentvault/authorities", s.auth(s.handleExecutionAuthorities))
+	s.mux.HandleFunc("/api/v1/agentvault/grants", s.auth(s.handleCredentialGrants))
+	s.mux.HandleFunc("/api/v1/agentvault/grants/revoke", s.auth(s.handleGrantRevocation))
 	s.mux.HandleFunc("/api/v1/replay", s.auth(s.handleReplay))
 	s.mux.HandleFunc("/api/v1/graph", s.auth(s.handleGraph))
 	s.mux.HandleFunc("/api/v1/incident/", s.auth(s.handleIncident))
@@ -237,7 +240,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"version":          s.version,
 		"platform":         runtime.GOOS + "/" + runtime.GOARCH,
 		"synthetic_demo":   s.cfg.Demo.Enabled,
-		"vault_storage":    map[bool]string{true: "synthetic-memory", false: "DPAPI"}[s.cfg.Demo.Enabled],
+		"vault_storage":    s.v.StorageMode(),
 		"management_port":  s.cfg.ManagementPort,
 		"audit_available":  s.audit != nil,
 		"worker_isolation": "unverified; enforce activation refused",
@@ -414,12 +417,47 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleVaultMetadata(w http.ResponseWriter, _ *http.Request) {
-	metadata := s.v.Metadata()
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+	if s.v == nil {
+		s.writeError(w, 503, "credential storage unavailable")
+		return
+	}
+	metadata := s.v.Inventory()
+	s.writeCredentialMetadata(w, map[string]interface{}{
 		"credentials": metadata,
+		"storage":     s.v.StorageMode(),
 		"count":       len(metadata),
 		"note":        "Secret values are never returned. Metadata only.",
 	})
+}
+
+func (s *Server) handleExecutionAuthorities(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		s.writeError(w, 405, "GET required")
+		return
+	}
+	if s.audit == nil {
+		s.writeError(w, 503, "audit unavailable")
+		return
+	}
+	records, err := s.audit.RecentExecutionAuthorities(r.Context(), s.cfg.WorkspaceID, 100)
+	if err != nil {
+		s.writeError(w, 503, "execution authority inventory unavailable")
+		return
+	}
+	s.writeCredentialMetadata(w, map[string]interface{}{"authorities": records, "note": "Already-consumed single-dispatch reservations; zero remaining uses. Most recent 100 global records examined. Credential-use grant budgets share these same reservation rows."})
+}
+
+func (s *Server) writeCredentialMetadata(w http.ResponseWriter, value interface{}) {
+	if s.scanner == nil {
+		s.writeError(w, 503, "credential metadata inspection unavailable")
+		return
+	}
+	raw, err := json.Marshal(value)
+	if err != nil || len(raw) > 1<<20 || s.scanner.Scan(string(raw)).Blocked {
+		s.writeError(w, 503, "sensitive or unsupported credential metadata withheld")
+		return
+	}
+	s.writeJSON(w, 200, value)
 }
 
 func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/intern_ali/aegismcp/internal/localipc"
 	"github.com/intern_ali/aegismcp/internal/scanner"
 	"github.com/intern_ali/aegismcp/internal/vault"
 )
@@ -15,20 +16,37 @@ import (
 // All secret values here are synthetic mock fixtures.
 const fixtureSecret = "MOCK_FIXTURE_VAULT_SECRET_NOT_REAL"
 
+func fixtureUse(t testing.TB, v *vault.Vault) vault.CredentialUse {
+	t.Helper()
+	expires := time.Now().Add(time.Hour)
+	if err := v.SetAuthority("fixture", vault.Authority{Principal: "human-owned-agent", ContextID: "owned-context", WorkspaceID: "owned-workspace", Tool: "fixture-tool", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: expires}); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := v.GetMetadata("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vault.CredentialUse{Principal: "human-owned-agent", ContextID: "owned-context", WorkspaceID: "owned-workspace", Tool: "fixture-tool", Provider: "github", Action: "issue.create", Origin: "https://api.github.com", Resource: "owner/repo", Scope: "issue.create", Version: meta.Version, ExecutionID: "synthetic-reserved-operation", ArgsDigest: strings.Repeat("a", 64), PolicyVersion: 1, ExpiresAt: expires}
+}
+
 func TestScopedCredentialResolutionAndCounter(t *testing.T) {
 	v := vault.NewMemoryVault()
 	if err := v.Set("fixture", "github", "repository.read, issue.create", fixtureSecret); err != nil {
 		t.Fatal(err)
 	}
+	use := fixtureUse(t, v)
 	for _, request := range [][3]string{{"fixture", "other", "issue.create"}, {"fixture", "github", "issue.list"}, {"missing", "github", "issue.create"}} {
-		if _, err := v.ResolveAuthorized(request[0], request[1], request[2]); err == nil {
+		changed := use
+		changed.Provider = request[1]
+		changed.Action = request[2]
+		if _, err := v.ResolveForUse(request[0], changed); err == nil {
 			t.Fatal("credential scope mismatch permitted")
 		}
 	}
 	if v.ResolutionCount() != 0 {
 		t.Fatal("denied operation retrieved credentials")
 	}
-	if _, err := v.ResolveAuthorized("fixture", "github", "issue.create"); err != nil {
+	if _, err := v.ResolveForUse("fixture", use); err != nil {
 		t.Fatal(err)
 	}
 	if v.ResolutionCount() != 1 {
@@ -56,6 +74,7 @@ func TestDPAPIVaultRoundTripAndNoPlaintextFile(t *testing.T) {
 	if err := v.Set("fixture", "github", "issue.create", fixtureSecret); err != nil {
 		t.Fatal(err)
 	}
+	use := fixtureUse(t, v)
 	bytes, err := os.ReadFile(filepath.Join(dir, "vault.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +86,7 @@ func TestDPAPIVaultRoundTripAndNoPlaintextFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := reopened.ResolveAuthorized("fixture", "github", "issue.create")
+	secret, err := reopened.ResolveForUse("fixture", use)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +97,9 @@ func TestDPAPIVaultRoundTripAndNoPlaintextFile(t *testing.T) {
 
 func TestMalformedVaultIndexFailsClosed(t *testing.T) {
 	dir := t.TempDir()
+	if err := localipc.EnsurePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "vault.json"), []byte(`[null]`), 0600); err != nil {
 		t.Fatal(err)
 	}

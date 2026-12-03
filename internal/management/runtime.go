@@ -41,6 +41,7 @@ func (s *Server) handleVaultAuthority(w http.ResponseWriter, r *http.Request) {
 		Origin    string    `json:"origin"`
 		Resources []string  `json:"resources"`
 		ExpiresAt time.Time `json:"expires_at"`
+		MaxUses   *int      `json:"max_uses"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
@@ -75,6 +76,10 @@ func (s *Server) handleVaultAuthority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant := vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: request.Tool, Origin: request.Origin, Resources: request.Resources, ExpiresAt: request.ExpiresAt}
+	grant.MaxUses = 1
+	if request.MaxUses != nil {
+		grant.MaxUses = *request.MaxUses
+	}
 	if err := s.v.SetAuthority(request.Alias, grant); err != nil {
 		s.writeError(w, 400, "authority configuration rejected")
 		return

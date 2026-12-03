@@ -66,6 +66,10 @@ func checkedConfig(args []string) ([]byte, error) {
 // storeCredential is human-only offline provisioning. Secret input never appears
 // in argv, an environment variable, a response or a diagnostic message.
 func storeCredential(args []string, input io.Reader) error {
+	return storeCredentialMode(args, input, false)
+}
+
+func storeCredentialMode(args []string, input io.Reader, rotation bool) error {
 	flags := flag.NewFlagSet("vault set", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "Configuration file")
@@ -76,7 +80,7 @@ func storeCredential(args []string, input io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+	if err := localipc.EnsurePrivateDir(cfg.DataDir); err != nil {
 		return fmt.Errorf("credential storage unavailable")
 	}
 	lock, err := instance.Acquire(filepath.Join(cfg.DataDir, "runtime.lock"), cfg.DatabasePath+".runtime.lock")
@@ -84,10 +88,25 @@ func storeCredential(args []string, input io.Reader) error {
 		return fmt.Errorf("stop the daemon before offline credential provisioning")
 	}
 	defer lock.Close()
+	parts := flags.Args()
+	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
+	if err != nil {
+		return fmt.Errorf("credential storage unavailable")
+	}
+	if rotation {
+		meta, err := v.GetMetadata(parts[0])
+		if err != nil || meta.Provider != parts[1] || meta.Scope != parts[2] {
+			return fmt.Errorf("rotation requires an existing alias with unchanged provider and scope")
+		}
+	}
 	if input == nil {
 		return fmt.Errorf("credential input unavailable")
 	}
-	raw, err := io.ReadAll(io.LimitReader(input, (64<<10)+3))
+	raw, handled, err := consoleCredential(input)
+	if !handled {
+		raw, err = io.ReadAll(io.LimitReader(input, (64<<10)+3))
+	}
+	defer clear(raw)
 	if err != nil {
 		return fmt.Errorf("credential input unavailable")
 	}
@@ -95,14 +114,39 @@ func storeCredential(args []string, input io.Reader) error {
 	if len(value) == 0 || len(value) > 64<<10 {
 		return fmt.Errorf("credential input empty or exceeds limit")
 	}
+	if v.Set(parts[0], parts[1], parts[2], value) != nil {
+		return fmt.Errorf("credential storage rejected")
+	}
+	return nil
+}
+
+func revokeCredential(args []string) error {
+	flags := flag.NewFlagSet("agentvault revoke", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "Configuration file")
+	if flags.Parse(args) != nil || flags.NArg() != 1 {
+		return fmt.Errorf("usage: aegis agentvault revoke [--config file] <alias>")
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	if err := localipc.CheckPrivateDir(cfg.DataDir); err != nil {
+		return fmt.Errorf("private runtime state required")
+	}
+	lock, err := instance.Acquire(filepath.Join(cfg.DataDir, "runtime.lock"), cfg.DatabasePath+".runtime.lock")
+	if err != nil {
+		return fmt.Errorf("stop the daemon before offline credential revocation")
+	}
+	defer lock.Close()
 	v, err := vault.NewVault(filepath.Join(cfg.DataDir, "vault"))
 	if err != nil {
 		return fmt.Errorf("credential storage unavailable")
 	}
-	parts := flags.Args()
-	if v.Set(parts[0], parts[1], parts[2], value) != nil {
-		return fmt.Errorf("credential storage rejected")
+	if err := v.Remove(flags.Arg(0)); err != nil {
+		return fmt.Errorf("local credential revocation rejected")
 	}
+	fmt.Println("Credential locally revoked; this does not revoke the provider's token.")
 	return nil
 }
 
@@ -180,10 +224,11 @@ func authorizeVault(args []string) error {
 	origin := flags.String("origin", "", "Exact destination origin")
 	resource := flags.String("resource", "", "Exact resource")
 	ttl := flags.Duration("ttl", time.Hour, "Authority lifetime")
+	maxUses := flags.Int("max-uses", 1, "Maximum durable reservations; zero explicitly selects unlimited until expiry")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if len(flags.Args()) != 1 || *tool == "" || *origin == "" || *resource == "" || *ttl < 30*time.Second || *ttl > 24*time.Hour {
+	if len(flags.Args()) != 1 || *tool == "" || *origin == "" || *resource == "" || *ttl < 30*time.Second || *ttl > 24*time.Hour || *maxUses < 0 || *maxUses > 10000 {
 		return fmt.Errorf("usage: aegis vault authorize [--config file] --tool name --origin https://host --resource owner/repo [--ttl 1h] <alias>")
 	}
 	cfg, err := config.Load(*configPath)
@@ -194,7 +239,7 @@ func authorizeVault(args []string) error {
 	if err != nil {
 		return fmt.Errorf("authenticated daemon must be running")
 	}
-	body, _ := json.Marshal(map[string]interface{}{"alias": flags.Args()[0], "tool": *tool, "origin": *origin, "resources": []string{*resource}, "expires_at": time.Now().Add(*ttl)})
+	body, _ := json.Marshal(map[string]interface{}{"alias": flags.Args()[0], "tool": *tool, "origin": *origin, "resources": []string{*resource}, "expires_at": time.Now().Add(*ttl), "max_uses": *maxUses})
 	req, err := http.NewRequest(http.MethodPost, baseURL(cfg)+"/api/v1/vault/authority", bytes.NewReader(body))
 	if err != nil {
 		return err

@@ -56,6 +56,8 @@ try {
     # the separate workload matrix retain their actual concurrent requests.
     & $GoPath test -p 1 -count=1 ./...
     if ($LASTEXITCODE -ne 0) { throw "Backend tests failed; artifact not rebuilt." }
+    & $GoPath test '-run=^$' '-bench=^BenchmarkLargeJSONDefaultDeadline$' '-benchtime=20x' ./internal/scanner
+    if ($LASTEXITCODE -ne 0) { throw 'Original DLP wall-clock availability expectation failed; artifact not rebuilt.' }
     & $GoPath vet ./...
     if ($LASTEXITCODE -ne 0) { throw "Backend vet failed; artifact not rebuilt." }
     New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null

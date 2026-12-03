@@ -66,6 +66,13 @@ func validTokenRole(role string) bool {
 	return role == "mgmt" || role == "mgmt-read" || role == "agent"
 }
 
+// CheckPrivateDir validates existing state without changing its permissions.
+func CheckPrivateDir(dir string) error { return checkPrivateDir(dir) }
+
+// OpenPrivateFile verifies the opened file's ownership/access before reading.
+// It never creates a file, repairs its ACL or interprets its contents.
+func OpenPrivateFile(path string) (*os.File, error) { return openPrivateToken(path, false) }
+
 // ReadToken never creates credentials or repairs an unsafe existing file.
 func ReadToken(dir, role string) (string, error) {
 	if !validTokenRole(role) {

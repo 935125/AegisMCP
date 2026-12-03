@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +11,8 @@ import (
 // Authority is installed by authenticated human administration. Empty or legacy
 // authority never grants broker use. Resources are exact, not wildcard patterns.
 type Authority struct {
+	GrantID     string    `json:"grant_id,omitempty"`
+	MaxUses     int       `json:"max_uses,omitempty"`
 	Principal   string    `json:"principal"`
 	ContextID   string    `json:"context_id"`
 	WorkspaceID string    `json:"workspace_id"`
@@ -27,11 +31,22 @@ type CredentialUse struct {
 }
 
 func (v *Vault) SetAuthority(alias string, grant Authority) error {
+	if grant.MaxUses < 0 || grant.MaxUses > 10000 {
+		return fmt.Errorf("vault: authority usage limit invalid")
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("vault: authority nonce unavailable")
+	}
+	grant.GrantID = "grant_" + hex.EncodeToString(nonce)
 	if grant.Principal == "" || grant.ContextID == "" || grant.WorkspaceID == "" || grant.Tool == "" || grant.Origin == "" || len(grant.Resources) == 0 || len(grant.Resources) > 128 || !grant.ExpiresAt.After(time.Now()) {
 		return fmt.Errorf("vault: complete unexpired credential authority required")
 	}
+	if len(grant.Principal) > 256 || len(grant.ContextID) > 128 || len(grant.WorkspaceID) > 256 || len(grant.Tool) > 256 || len(grant.Origin) > 512 {
+		return fmt.Errorf("vault: authority metadata exceeds limits")
+	}
 	for _, resource := range grant.Resources {
-		if resource == "" || resource == "*" {
+		if resource == "" || resource == "*" || len(resource) > 1024 {
 			return fmt.Errorf("vault: exact resource required")
 		}
 	}
@@ -56,6 +71,61 @@ func (v *Vault) SetAuthority(alias string, grant Authority) error {
 		}
 	}
 	return nil
+}
+
+// GrantTerms returns nonsecret constraints from the same validated version.
+// The broker enforces uses in its existing durable reservation transaction.
+func (v *Vault) GrantTerms(alias string, use CredentialUse) (string, int, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if err := v.validateUseLocked(alias, use); err != nil {
+		return "", 0, err
+	}
+	a := v.entries[alias].Authority
+	if a.GrantID == "" {
+		return fmt.Sprintf("legacy:%s:%d", alias, use.Version), a.MaxUses, nil
+	}
+	return a.GrantID, a.MaxUses, nil
+}
+
+func (v *Vault) AuthorityDeadline(alias string, version uint64) (time.Time, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	e := v.entries[alias]
+	if e == nil || e.Revoked || entryVersion(e) != version || e.Authority == nil || !e.Authority.ExpiresAt.After(time.Now()) {
+		return time.Time{}, fmt.Errorf("vault: current authority unavailable")
+	}
+	return e.Authority.ExpiresAt, nil
+}
+
+// RevokeGrant invalidates the selected current grant without deleting its
+// encrypted credential. A rotated/replaced grant ID cannot revoke a successor.
+func (v *Vault) RevokeGrant(id string) error {
+	if id == "" {
+		return fmt.Errorf("vault: grant identity required")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for alias, e := range v.entries {
+		if e.Revoked || e.Authority == nil || e.Authority.GrantID != id {
+			continue
+		}
+		copy := *e
+		copy.Authority = nil
+		copy.Version = entryVersion(e) + 1
+		if copy.Version == 0 {
+			return fmt.Errorf("vault: version exhausted")
+		}
+		v.entries[alias] = &copy
+		if !v.memMode {
+			if err := v.save(); err != nil {
+				v.entries[alias] = e
+				return fmt.Errorf("vault: grant revocation persistence failed")
+			}
+		}
+		return nil
+	}
+	return fmt.Errorf("vault: current grant not found")
 }
 
 func (v *Vault) ResolveForUse(alias string, use CredentialUse) (string, error) {
@@ -86,6 +156,13 @@ func (v *Vault) HoldUse(alias string, use CredentialUse) (func(), error) {
 	return v.mu.RUnlock, nil
 }
 func (v *Vault) validateUseLocked(alias string, use CredentialUse) error {
+	if use.Principal == "" || use.ContextID == "" || use.WorkspaceID == "" || use.Tool == "" || use.Provider == "" || use.Action == "" || use.Origin == "" || use.Resource == "" || use.Scope == "" {
+		return fmt.Errorf("vault: complete trusted execution identity required")
+	}
+	digest, err := hex.DecodeString(use.ArgsDigest)
+	if err != nil || len(digest) != 32 {
+		return fmt.Errorf("vault: canonical operation digest invalid")
+	}
 	e := v.entries[alias]
 	if e == nil || e.Revoked || e.Authority == nil || use.Version == 0 || use.Version != entryVersion(e) || e.Provider != use.Provider || use.ExecutionID == "" || len(use.ArgsDigest) != 64 || use.PolicyVersion <= 0 || !use.ExpiresAt.After(time.Now()) {
 		return fmt.Errorf("vault: credential authority denied")
