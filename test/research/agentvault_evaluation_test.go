@@ -118,10 +118,23 @@ func TestAgentVaultV72Evaluation(t *testing.T) {
 					t.Fatal(err)
 				}
 				scan := scanner.NewScanner(scanner.DefaultConfig(), registry)
-				begin := time.Now()
 				result := scan.Scan(payload)
-				timings = append(timings, time.Since(begin).Nanoseconds())
-				totalBytes += len(payload)
+				// Small individual calls can fall below this host's timer resolution.
+				// Measure a batch mean, separately from the one labelled decision.
+				// These are percentiles across sample batch means, not per-call tails.
+				begin := time.Now()
+				iterations := 0
+				for {
+					for repeat := 0; repeat < 64; repeat++ {
+						_ = scan.Scan(payload)
+						iterations++
+					}
+					if time.Since(begin) >= 10*time.Millisecond {
+						break
+					}
+				}
+				timings = append(timings, time.Since(begin).Nanoseconds()/int64(iterations))
+				totalBytes += len(payload) * (iterations + 1)
 				certain := result.DetectionType == scanner.DetectionRegisteredSecret || result.DetectionType == scanner.DetectionCanarySecret || result.DetectionType == scanner.DetectionKnownPattern
 				if result.DetectionType == scanner.DetectionUnknown {
 					unknowns++
@@ -141,7 +154,7 @@ func TestAgentVaultV72Evaluation(t *testing.T) {
 		for category, m := range byCategory {
 			perCategory[category] = avSummary(*m)
 		}
-		results[partition] = map[string]interface{}{"confirmed_detection": avSummary(confirmed), "blocking_decision": avSummary(decision), "per_category_confirmed": perCategory, "unknown_rejections": unknowns, "entropy_suspicions": suspicious, "samples": len(timings), "latency_ns_p50": timings[49], "latency_ns_p95": timings[94], "latency_ns_p99": timings[98], "bytes_per_second_including_setup": float64(totalBytes) / elapsed.Seconds(), "allocated_bytes_including_setup": after.TotalAlloc - before.TotalAlloc, "elapsed_ns_including_setup": elapsed.Nanoseconds()}
+		results[partition] = map[string]interface{}{"confirmed_detection": avSummary(confirmed), "blocking_decision": avSummary(decision), "per_category_confirmed": perCategory, "unknown_rejections": unknowns, "entropy_suspicions": suspicious, "samples": len(timings), "sample_batch_mean_ns_p50": timings[49], "sample_batch_mean_ns_p95": timings[94], "sample_batch_mean_ns_p99": timings[98], "timing_protocol": "Each fixed sample repeated in batches of 64 until >=10ms; percentiles of sample batch means, not per-call tail latency. Throughput/allocation totals include repetitions and setup.", "bytes_per_second_including_setup": float64(totalBytes) / elapsed.Seconds(), "allocated_bytes_including_setup": after.TotalAlloc - before.TotalAlloc, "elapsed_ns_including_setup": elapsed.Nanoseconds()}
 	}
 	freeze := "testdata/agentvault-v72.sha256"
 	if os.Getenv("AEGIS_FREEZE_AV72") == "1" {

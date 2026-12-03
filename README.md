@@ -64,7 +64,9 @@ flowchart LR
 
 Use `aegis agentvault set`, `authorize`, `rotate` and `revoke` through the human CLI. Provisioning supports hidden Windows console input and bounded redirected stdin. No agent-facing credential retrieval or self-approval is added. Offline rotation/revocation require the daemon stopped. Local revocation does not revoke the provider token remotely.
 
-The AgentVault page shows actual credential versions, authority bindings, local revocation state and durable consumed execution reservations. Reusable grant issuance, configurable multi-use authority, complete credential-expiry metadata and automatic management bearer expiry remain incomplete. DPAPI does not isolate against equivalent-user native processes. Historical credential provenance still blocks publication; native Enforce remains unavailable.
+The AgentVault page shows actual credential versions, policy/capability bindings, finite grant budgets, human grant revocation and durable consumed execution reservations. Human authorization defaults to one use; `--max-uses` sets an explicit budget and `--capability` selects an exact capability. `aegis agentvault grants list|revoke` uses the authenticated management API. Rotation does not reset exhausted budgets. Complete credential-specific policy constraints, credential-expiry metadata and automatic management bearer expiry remain incomplete. DPAPI does not isolate against equivalent-user native processes. Historical credential provenance still blocks publication; native Enforce remains unavailable.
+
+![AgentVault showing a synthetic DPAPI-backed credential and measured grant usage](docs/screenshots/agentvault.png)
 
 ## Supported operations
 

@@ -8,21 +8,24 @@ import (
 	"time"
 )
 
-// Authority is installed by authenticated human administration. Empty or legacy
-// authority never grants broker use. Resources are exact, not wildcard patterns.
+// Authority is installed by authenticated human administration. Empty or
+// policy-unbound authority never grants broker use. Resources are exact.
 type Authority struct {
-	GrantID     string    `json:"grant_id,omitempty"`
-	MaxUses     int       `json:"max_uses,omitempty"`
-	Principal   string    `json:"principal"`
-	ContextID   string    `json:"context_id"`
-	WorkspaceID string    `json:"workspace_id"`
-	Tool        string    `json:"tool"`
-	Origin      string    `json:"origin"`
-	Resources   []string  `json:"resources"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	PolicyVersion int       `json:"policy_version,omitempty"`
+	CapabilityID  string    `json:"capability_id,omitempty"`
+	GrantID       string    `json:"grant_id,omitempty"`
+	MaxUses       int       `json:"max_uses,omitempty"`
+	Principal     string    `json:"principal"`
+	ContextID     string    `json:"context_id"`
+	WorkspaceID   string    `json:"workspace_id"`
+	Tool          string    `json:"tool"`
+	Origin        string    `json:"origin"`
+	Resources     []string  `json:"resources"`
+	ExpiresAt     time.Time `json:"expires_at"`
 }
 
 type CredentialUse struct {
+	CapabilityID                                                                       string
 	Principal, ContextID, WorkspaceID, Tool, Provider, Action, Origin, Resource, Scope string
 	Version                                                                            uint64
 	ExecutionID, ArgsDigest                                                            string
@@ -33,6 +36,9 @@ type CredentialUse struct {
 func (v *Vault) SetAuthority(alias string, grant Authority) error {
 	if grant.MaxUses < 0 || grant.MaxUses > 10000 {
 		return fmt.Errorf("vault: authority usage limit invalid")
+	}
+	if grant.PolicyVersion <= 0 || len(grant.CapabilityID) > 256 {
+		return fmt.Errorf("vault: policy binding invalid")
 	}
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
@@ -168,6 +174,12 @@ func (v *Vault) validateUseLocked(alias string, use CredentialUse) error {
 		return fmt.Errorf("vault: credential authority denied")
 	}
 	a := e.Authority
+	if a.PolicyVersion <= 0 || a.PolicyVersion != use.PolicyVersion {
+		return fmt.Errorf("vault: obsolete grant policy binding")
+	}
+	if a.CapabilityID != "" && a.CapabilityID != use.CapabilityID {
+		return fmt.Errorf("vault: credential capability binding denied")
+	}
 	if a.Principal != use.Principal || a.ContextID != use.ContextID || a.WorkspaceID != use.WorkspaceID || a.Tool != use.Tool || a.Origin != use.Origin || !a.ExpiresAt.After(time.Now()) || use.ExpiresAt.After(a.ExpiresAt) {
 		return fmt.Errorf("vault: credential authority mismatch or expired")
 	}

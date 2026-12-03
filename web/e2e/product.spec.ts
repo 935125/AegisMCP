@@ -175,8 +175,10 @@ test('official MCP client and real dashboard complete the protected synthetic wo
       await expect(inventory).toContainText('mock://mockapi');
       await expect(page.getByText('Authority configured', { exact: true })).toBeVisible();
       await expect(page.getByRole('table',{name:'AgentVault execution authority'})).toContainText('mockapi-demo');
-      await expect(page.getByRole('table',{name:'AgentVault credential grants'})).toContainText('Expired or exhausted');
+      await expect(page.getByRole('table',{name:'AgentVault credential grants'})).toContainText('Expired, exhausted or obsolete policy');
+      await page.setViewportSize({width:1440,height:1800});
       await page.screenshot({ path: resolve(screenshots, '07-agentvault.png'), fullPage: true });
+      await page.setViewportSize({width:1440,height:1000});
       await page.getByRole('button',{name:'Revoke grant',exact:true}).click();
       await expect(page.getByText('No identified credential-use grants.',{exact:false})).toBeVisible();
     }
@@ -211,6 +213,17 @@ test('official MCP client and real dashboard complete the protected synthetic wo
   expect((await events.json()).count).toBeGreaterThan(10);
   const persistedGraph = await request.get(baseURL + '/api/v1/graph', { headers: { Authorization: 'Bearer ' + admin } });
   expect((await persistedGraph.json()).nodes.length).toBeGreaterThan(10);
+  const authorityResponse = await request.get(baseURL + '/api/v1/agentvault/authorities', {headers:{Authorization:'Bearer '+admin}});
+  const authorityRows = (await authorityResponse.json()).authorities as Array<{execution_id:string;parent_operation_id:string;grant_id?:string;credential_alias?:string}>;
+  const graphResponse = await request.get(baseURL + '/api/v1/graph', {headers:{Authorization:'Bearer '+admin}});
+  const graphNodes = (await graphResponse.json()).nodes as Array<{id:string;metadata?:{broker_execution_id?:string;credential_grant_id?:string}}>;
+  const credentialExecutions = authorityRows.filter(row=>row.credential_alias==='mockapi-demo');
+  expect(credentialExecutions).toHaveLength(2);
+  for (const row of credentialExecutions) {
+    const node = graphNodes.find(node=>node.id==='op:'+row.parent_operation_id);
+    expect(node?.metadata?.broker_execution_id).toBe(row.execution_id);
+    expect(node?.metadata?.credential_grant_id).toBe(row.grant_id);
+  }
   await page.reload();
   await expect(page.getByRole('alert')).toContainText('Authentication required');
   await authenticate(page);

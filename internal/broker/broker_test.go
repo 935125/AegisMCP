@@ -106,7 +106,7 @@ func setup(t *testing.T, requiresApproval bool) *harness {
 	b.RegisterProvider(p)
 	b.SetAuditStore(audit)
 	req := broker.ExecuteRequest{Principal: ac.Principal.ID, ContextID: ac.ID, Tool: "fixture.publish", Provider: "fixture", Action: "issue.create", Resource: "demo/test", Args: json.RawMessage(`{"title":"Synthetic fixture","body":"public fixture body"}`), CredentialAlias: "fixture-credential", ObjectHandles: []string{object.ID}}
-	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://fixture", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{PolicyVersion: 1, Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://fixture", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	return &harness{b, pol, prov, appr, v, audit, p, identity.WithAuthContext(context.Background(), ac), ac, req, object}

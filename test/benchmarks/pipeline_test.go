@@ -118,7 +118,7 @@ func runProtectedWorkload(t *testing.T, size, workers int) {
 	engine.SetAuditStore(audit)
 	engine.RegisterProvider(provider)
 	auth := identity.NewResolver(config.ModeBroker).CreateConnectionContext("developer", "synthetic performance fixture")
-	if err := credentials.SetAuthority("mock-performance", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "synthetic_benchmark_publish", Origin: "mock://benchmark", Resources: []string{"demo/performance"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := credentials.SetAuthority("mock-performance", vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "synthetic_benchmark_publish", Origin: "mock://benchmark", Resources: []string{"demo/performance"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	ctx := identity.WithAuthContext(context.Background(), auth)

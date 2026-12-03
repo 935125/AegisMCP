@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/intern_ali/aegismcp/internal/broker"
+	"github.com/intern_ali/aegismcp/internal/policy"
 	"github.com/intern_ali/aegismcp/internal/vault"
 	"strings"
 	"sync"
@@ -12,10 +13,69 @@ import (
 	"time"
 )
 
+func TestAgentVaultGrantPolicyAndCapabilityBindingBeforeEffects(t *testing.T) {
+	for _, mismatch := range []string{"policy", "capability"} {
+		t.Run(mismatch, func(t *testing.T) {
+			h := setup(t, false)
+			grant := vault.Authority{PolicyVersion: 1, CapabilityID: "fixture-write", Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(time.Hour), MaxUses: 1}
+			if mismatch == "capability" {
+				grant.CapabilityID = "other-capability"
+			}
+			if err := h.v.SetAuthority(h.req.CredentialAlias, grant); err != nil {
+				t.Fatal(err)
+			}
+			if mismatch == "policy" {
+				if err := h.pol.Reload(&policy.PolicyFile{Version: 2, Default: "deny", Capabilities: []policy.Capability{{ID: "fixture-write", Principal: "developer", Provider: "fixture", Actions: []string{"issue.create"}, Resources: []string{"demo/*"}}}, FlowRules: []policy.FlowRule{{SourceClassification: "public", DestinationClassification: "public", Allowed: true}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.assertBlocked(t, h.ctx, &h.req)
+			grant.PolicyVersion = h.pol.ActiveSnapshot().Version
+			grant.CapabilityID = "fixture-write"
+			if err := h.v.SetAuthority(h.req.CredentialAlias, grant); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.b.Execute(h.ctx, &h.req); err != nil {
+				t.Fatal("human renewal did not restore current authorized operation:", err)
+			}
+			if h.v.ResolutionCount() != 1 || h.p.calls.Load() != 1 {
+				t.Fatal("unexpected protected effects after renewal")
+			}
+		})
+	}
+}
+
 type leaseObservedProvider struct {
 	*fixtureProvider
 	entered chan struct{}
 	release chan struct{}
+}
+
+type deadlineObservedProvider struct {
+	*fixtureProvider
+	deadline time.Time
+}
+
+func (p *deadlineObservedProvider) Execute(ctx context.Context, action, resource string, args json.RawMessage, credential string) (*broker.ProviderResult, error) {
+	p.deadline, _ = ctx.Deadline()
+	return p.fixtureProvider.Execute(ctx, action, resource, args, credential)
+}
+
+func TestAgentVaultProviderContextCannotOutliveGrant(t *testing.T) {
+	h := setup(t, false)
+	installLimitedGrant(t, h, 1, 2*time.Second)
+	p := &deadlineObservedProvider{fixtureProvider: h.p}
+	h.b.RegisterProvider(p)
+	expires := h.v.Inventory()[0].AuthorityExpiresAt
+	if expires == nil {
+		t.Fatal("missing authority expiry")
+	}
+	if _, err := h.b.Execute(h.ctx, &h.req); err != nil {
+		t.Fatal(err)
+	}
+	if p.deadline.IsZero() || p.deadline.After(*expires) {
+		t.Fatal("provider context exceeded credential authority lifetime")
+	}
 }
 
 func (p *leaseObservedProvider) Execute(ctx context.Context, action, resource string, args json.RawMessage, credential string) (*broker.ProviderResult, error) {
@@ -66,7 +126,7 @@ func TestAgentVaultRevocationWaitsForAdmittedDispatchLease(t *testing.T) {
 
 func installLimitedGrant(t *testing.T, h *harness, limit int, ttl time.Duration) string {
 	t.Helper()
-	err := h.v.SetAuthority(h.req.CredentialAlias, vault.Authority{Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(ttl), MaxUses: limit})
+	err := h.v.SetAuthority(h.req.CredentialAlias, vault.Authority{PolicyVersion: 1, Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(ttl), MaxUses: limit})
 	if err != nil {
 		t.Fatal(err)
 	}

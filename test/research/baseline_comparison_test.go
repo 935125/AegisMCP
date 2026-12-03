@@ -159,7 +159,7 @@ func evaluate(t *testing.T, b baseline, s scenario) (allowed bool, calls int64, 
 		hashes = nil
 	}
 	req := &broker.ExecuteRequest{Principal: ac.Principal.ID, ContextID: ac.ID, Tool: "research.publish", Provider: provider.Name(), Action: "issue.create", Resource: "demo/research", Args: args, CredentialAlias: "research-credential", ObjectHandles: handles}
-	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://research", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := v.SetAuthority(req.CredentialAlias, vault.Authority{PolicyVersion: 1, Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: req.Tool, Origin: "mock://research", Resources: []string{req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	if s.humanApproves {

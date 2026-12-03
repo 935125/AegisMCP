@@ -31,17 +31,18 @@ func (s *Server) handleVaultAuthority(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 405, "POST required")
 		return
 	}
-	if s.runtimeContext == nil || s.runtimeContext.Principal == nil || s.scanner == nil || s.audit == nil || s.v == nil {
+	if s.runtimeContext == nil || s.runtimeContext.Principal == nil || s.scanner == nil || s.audit == nil || s.v == nil || s.policyEng == nil {
 		s.writeError(w, 503, "trusted administration dependencies unavailable")
 		return
 	}
 	var request struct {
-		Alias     string    `json:"alias"`
-		Tool      string    `json:"tool"`
-		Origin    string    `json:"origin"`
-		Resources []string  `json:"resources"`
-		ExpiresAt time.Time `json:"expires_at"`
-		MaxUses   *int      `json:"max_uses"`
+		Alias        string    `json:"alias"`
+		Tool         string    `json:"tool"`
+		Origin       string    `json:"origin"`
+		Resources    []string  `json:"resources"`
+		ExpiresAt    time.Time `json:"expires_at"`
+		MaxUses      *int      `json:"max_uses"`
+		CapabilityID string    `json:"capability_id"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 	decoder.DisallowUnknownFields()
@@ -76,6 +77,8 @@ func (s *Server) handleVaultAuthority(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant := vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: request.Tool, Origin: request.Origin, Resources: request.Resources, ExpiresAt: request.ExpiresAt}
+	grant.PolicyVersion = s.policyEng.ActiveSnapshot().Version
+	grant.CapabilityID = request.CapabilityID
 	grant.MaxUses = 1
 	if request.MaxUses != nil {
 		grant.MaxUses = *request.MaxUses

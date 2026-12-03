@@ -225,6 +225,7 @@ func authorizeVault(args []string) error {
 	resource := flags.String("resource", "", "Exact resource")
 	ttl := flags.Duration("ttl", time.Hour, "Authority lifetime")
 	maxUses := flags.Int("max-uses", 1, "Maximum durable reservations; zero explicitly selects unlimited until expiry")
+	capability := flags.String("capability", "", "Optional exact capability identity")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -239,7 +240,7 @@ func authorizeVault(args []string) error {
 	if err != nil {
 		return fmt.Errorf("authenticated daemon must be running")
 	}
-	body, _ := json.Marshal(map[string]interface{}{"alias": flags.Args()[0], "tool": *tool, "origin": *origin, "resources": []string{*resource}, "expires_at": time.Now().Add(*ttl), "max_uses": *maxUses})
+	body, _ := json.Marshal(map[string]interface{}{"alias": flags.Args()[0], "tool": *tool, "origin": *origin, "resources": []string{*resource}, "expires_at": time.Now().Add(*ttl), "max_uses": *maxUses, "capability_id": *capability})
 	req, err := http.NewRequest(http.MethodPost, baseURL(cfg)+"/api/v1/vault/authority", bytes.NewReader(body))
 	if err != nil {
 		return err

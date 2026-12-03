@@ -307,6 +307,7 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 	}
 	use := vault.CredentialUse{Principal: req.Principal, ContextID: req.ContextID, WorkspaceID: req.WorkspaceID, Tool: req.Tool, Provider: req.Provider, Action: req.Action,
 		Origin: operation.Origin, Resource: req.Resource, Scope: operation.Scope, Version: credentialVersion, ExecutionID: req.ExecutionID, ArgsDigest: hex.EncodeToString(argsDigest[:]), PolicyVersion: decision.PolicyVersion, ExpiresAt: expires}
+	use.CapabilityID = decision.CapabilityID
 	if req.CredentialAlias != "" {
 		if err := b.vault.AuthorizeUse(req.CredentialAlias, use); err != nil {
 			return nil, fmt.Errorf("broker: credential authority denied")
@@ -419,12 +420,16 @@ func (b *Broker) Execute(ctx context.Context, input *ExecuteRequest) (*ProviderR
 		}
 		defer releaseUse()
 	}
-	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	execCtx, cancel := context.WithDeadline(ctx, expires)
 	defer cancel()
 	if err := audit.Record(ctx, &telemetry.Event{EventType: telemetry.EventBrokerExecute, Principal: req.Principal, ContextID: req.ContextID, Tool: req.Tool, Provider: req.Provider, Action: req.Action, Resource: req.Resource,
 		DecisionCode: "DISPATCH_STARTED", RedactedReason: "Execution reservation " + intentID + " entering trusted adapter", ApprovalRef: req.ChallengeID, PolicyVersion: decision.PolicyVersion, Allowed: true, ProtectionBoundary: telemetry.BoundaryBroker}); err != nil {
 		_ = finish("FAILED")
 		return failure("dispatch evidence unavailable", false)
+	}
+	if execCtx.Err() != nil {
+		_ = finish("FAILED")
+		return failure("execution authority expired before adapter entry", false)
 	}
 	result, err := provider.Execute(execCtx, req.Action, req.Resource, req.Args, credential)
 	if err != nil || result == nil {

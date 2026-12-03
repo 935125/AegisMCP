@@ -36,7 +36,7 @@ func TestPersistedDemoDoesNotResurrectRevokedGrantOrCredential(t *testing.T) {
 	if err := initializeSyntheticCredential(v); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeSyntheticAuthority(v, ac, true); err != nil {
+	if err := initializeSyntheticAuthority(v, ac, true, 1); err != nil {
 		t.Fatal(err)
 	}
 	rows := v.Inventory()
@@ -52,7 +52,7 @@ func TestPersistedDemoDoesNotResurrectRevokedGrantOrCredential(t *testing.T) {
 	if err := initializeSyntheticCredential(v); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeSyntheticAuthority(v, ac, true); err != nil {
+	if err := initializeSyntheticAuthority(v, ac, true, 1); err != nil {
 		t.Fatal(err)
 	}
 	rows = v.Inventory()
@@ -69,7 +69,7 @@ func TestPersistedDemoDoesNotResurrectRevokedGrantOrCredential(t *testing.T) {
 	if err := initializeSyntheticCredential(v); err != nil {
 		t.Fatal(err)
 	}
-	if err := initializeSyntheticAuthority(v, ac, true); err != nil {
+	if err := initializeSyntheticAuthority(v, ac, true, 1); err != nil {
 		t.Fatal(err)
 	}
 	if !v.Inventory()[0].Revoked {

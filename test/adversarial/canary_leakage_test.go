@@ -95,7 +95,7 @@ func TestZeroCanaryCredentialLeakageAcrossInterfaces(t *testing.T) {
 
 	resolver := identity.NewResolver(config.ModeBroker)
 	authCtx := resolver.CreateConnectionContext("developer", "Canary Principal")
-	if err := v.SetAuthority("canary-alias", vault.Authority{Principal: authCtx.Principal.ID, ContextID: authCtx.ID, WorkspaceID: authCtx.WorkspaceID, Tool: "aegis_send_data", Origin: "mock://canary", Resources: []string{"demo/target"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := v.SetAuthority("canary-alias", vault.Authority{PolicyVersion: 1, Principal: authCtx.Principal.ID, ContextID: authCtx.ID, WorkspaceID: authCtx.WorkspaceID, Tool: "aegis_send_data", Origin: "mock://canary", Resources: []string{"demo/target"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 

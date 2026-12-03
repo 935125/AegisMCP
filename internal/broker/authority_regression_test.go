@@ -12,7 +12,7 @@ func TestCredentialAuthorityRejectsSubstitutionBeforeLookup(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			h := setup(t, true)
 			if change == "grant-expiry" {
-				if err := h.v.SetAuthority(h.req.CredentialAlias, vault.Authority{Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(10 * time.Millisecond)}); err != nil {
+				if err := h.v.SetAuthority(h.req.CredentialAlias, vault.Authority{PolicyVersion: 1, Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(10 * time.Millisecond)}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -27,7 +27,7 @@ func TestCredentialAuthorityRejectsSubstitutionBeforeLookup(t *testing.T) {
 			case "resource":
 				h.req.Resource = "demo/another-resource"
 			case "grant-principal", "grant-context":
-				grant := vault.Authority{Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}
+				grant := vault.Authority{PolicyVersion: 1, Principal: h.ac.Principal.ID, ContextID: h.ac.ID, WorkspaceID: h.ac.WorkspaceID, Tool: h.req.Tool, Origin: "mock://fixture", Resources: []string{h.req.Resource}, ExpiresAt: time.Now().Add(time.Hour)}
 				if change == "grant-principal" {
 					grant.Principal = "other"
 				} else {

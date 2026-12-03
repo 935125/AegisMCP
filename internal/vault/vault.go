@@ -26,6 +26,8 @@ import (
 
 // CredentialMetadata describes a stored credential without exposing its value.
 type CredentialMetadata struct {
+	GrantPolicyVersion int        `json:"grant_policy_version,omitempty"`
+	CapabilityID       string     `json:"capability_id,omitempty"`
 	Principal          string     `json:"principal,omitempty"`
 	Tool               string     `json:"tool,omitempty"`
 	GrantID            string     `json:"grant_id,omitempty"`
@@ -59,6 +61,8 @@ func (v *Vault) Inventory() []CredentialMetadata {
 		}
 		if e.Authority != nil {
 			a := e.Authority
+			m.GrantPolicyVersion = a.PolicyVersion
+			m.CapabilityID = a.CapabilityID
 			m.Principal = a.Principal
 			m.Tool = a.Tool
 			m.GrantID = a.GrantID
@@ -532,7 +536,7 @@ func (v *Vault) load() error {
 	for _, e := range entries {
 		if e != nil && e.Authority != nil {
 			a := e.Authority
-			if a.MaxUses < 0 || a.MaxUses > 10000 || len(a.GrantID) > 64 || (a.MaxUses > 0 && a.GrantID == "") {
+			if a.MaxUses < 0 || a.MaxUses > 10000 || len(a.GrantID) > 64 || (a.MaxUses > 0 && a.GrantID == "") || a.PolicyVersion < 0 || len(a.CapabilityID) > 256 {
 				return fmt.Errorf("vault: invalid persisted grant constraints")
 			}
 		}

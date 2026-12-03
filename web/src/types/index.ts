@@ -107,6 +107,8 @@ export interface PolicyData {
 }
 
 export interface CredentialMetadata {
+	grant_policy_version?:number;
+	capability_id?:string;
 	principal?:string;
 	tool?:string;
 	grant_id?:string;
@@ -129,6 +131,7 @@ export interface CredentialMetadata {
 export interface CredentialGrant extends CredentialMetadata {used:number;remaining:number|null;active:boolean}
 
 export interface ExecutionAuthority {
+	grant_id?:string;
 	parent_operation_id?:string;
 	capability_id?:string;
   execution_id: string; principal: string; workspace_id: string;

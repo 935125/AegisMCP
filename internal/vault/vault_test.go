@@ -19,7 +19,7 @@ const fixtureSecret = "MOCK_FIXTURE_VAULT_SECRET_NOT_REAL"
 func fixtureUse(t testing.TB, v *vault.Vault) vault.CredentialUse {
 	t.Helper()
 	expires := time.Now().Add(time.Hour)
-	if err := v.SetAuthority("fixture", vault.Authority{Principal: "human-owned-agent", ContextID: "owned-context", WorkspaceID: "owned-workspace", Tool: "fixture-tool", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: expires}); err != nil {
+	if err := v.SetAuthority("fixture", vault.Authority{PolicyVersion: 1, Principal: "human-owned-agent", ContextID: "owned-context", WorkspaceID: "owned-workspace", Tool: "fixture-tool", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: expires}); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := v.GetMetadata("fixture")

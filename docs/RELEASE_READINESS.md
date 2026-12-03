@@ -17,8 +17,8 @@ The [engineering report](V7_ENGINEERING_REPORT.md) contains the independent gate
 | Secrets | Raw history gate fails on 12 candidates across three commits; owner provenance/rotation resolution outstanding. A separate source checksum candidate is publicly reproducible metadata |
 | Native isolation | Unavailable; no verified WFP/AppContainer/container integration; Enforce activation refuses |
 | Research | Frozen synthetic metrics and bounded model reproduced; blind generalization and independent full-runtime formal proof absent |
-| Publication | Separate confirmation required by the request and historical candidates unresolved; no push or release publication |
+| Publication | Historical candidates unresolved; request explicitly prohibits push until provenance and publication gates are resolved. No push or release publication |
 
 Release artifacts carry the actual version, source identity, source inventory and checksum rather than a readiness certification. Local audit/reservation archival, external integrity checkpoints and complete incident lineage remain open engineering work. Passing selected tests does not close these gates.
 
-V7.2 AgentVault remains a development integration. See [the classified backlog](AGENTVAULT.md). Reusable/configurable grants, persistent bearer expiry, complete lifecycle metadata, independent review and comparative research are not all complete.
+V7.2 AgentVault remains a development integration. Finite grants, policy binding and grant-only revocation are implemented and tested. See [the classified backlog](AGENTVAULT.md) for unfinished credential-specific policy schema, persistent bearer expiry, complete lifecycle metadata/CLI coverage, independent review and comparative research.

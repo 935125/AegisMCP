@@ -19,7 +19,7 @@ func TestAgentVaultGrantRevocationRequiresIndependentAdministrativeRole(t *testi
 	if err := s.v.Set("fixture", "github", "repository.read", "MOCK_GRANT_ADMIN_NONFUNCTIONAL"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.v.SetAuthority("fixture", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: s.cfg.WorkspaceID, Tool: "aegis_github", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour), MaxUses: 1}); err != nil {
+	if err := s.v.SetAuthority("fixture", vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: s.cfg.WorkspaceID, Tool: "aegis_github", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour), MaxUses: 1}); err != nil {
 		t.Fatal(err)
 	}
 	id := s.v.Inventory()[0].GrantID
@@ -64,7 +64,7 @@ func TestAgentVaultGrantMutationFailsClosedWhenAuditUnavailable(t *testing.T) {
 	if err := s.v.Set("fixture", "github", "repository.read", "MOCK_GRANT_AUDIT_NONFUNCTIONAL"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.v.SetAuthority("fixture", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: s.cfg.WorkspaceID, Tool: "aegis_github", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour), MaxUses: 1}); err != nil {
+	if err := s.v.SetAuthority("fixture", vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: s.cfg.WorkspaceID, Tool: "aegis_github", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour), MaxUses: 1}); err != nil {
 		t.Fatal(err)
 	}
 	id := s.v.Inventory()[0].GrantID

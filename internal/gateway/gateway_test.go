@@ -83,7 +83,7 @@ func gatewayFixture(t testing.TB) (*Gateway, *identity.AuthorizationContext, *co
 	brk.RegisterProvider(provider)
 	resolver := identity.NewResolver(config.ModeBroker)
 	auth := resolver.CreateConnectionContext("developer", "synthetic MCP client")
-	if err := credentials.SetAuthority("mockapi-demo", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := credentials.SetAuthority("mockapi-demo", vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	gw := New(config.Defaults(), resolver, pol, prov, scan, appr, brk, audit, nil)

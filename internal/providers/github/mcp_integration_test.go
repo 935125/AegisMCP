@@ -74,7 +74,7 @@ func TestGitHubToolsThroughMCPWithControlledTLSReceiver(t *testing.T) {
 	}
 	resolver := identity.NewResolver(config.ModeBroker)
 	auth := resolver.CreateConnectionContext("developer", "MCP fixture")
-	if err := v.SetAuthority("github", vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_github", Origin: apiBase, Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+	if err := v.SetAuthority("github", vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_github", Origin: apiBase, Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
 	audit, err := telemetry.Open(filepath.Join(t.TempDir(), "audit.db"))

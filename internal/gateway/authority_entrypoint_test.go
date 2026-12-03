@@ -14,7 +14,7 @@ func TestMCPAuthorityChangesHaveZeroCredentialAndUpstreamEffects(t *testing.T) {
 	for _, mutation := range []string{"principal", "context", "workspace", "tool", "origin", "resource", "expired"} {
 		t.Run(mutation, func(t *testing.T) {
 			gw, auth, provider, approvals := gatewayFixture(t)
-			grant := vault.Authority{Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo"}, ExpiresAt: time.Now().Add(time.Hour)}
+			grant := vault.Authority{PolicyVersion: 1, Principal: auth.Principal.ID, ContextID: auth.ID, WorkspaceID: auth.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo"}, ExpiresAt: time.Now().Add(time.Hour)}
 			switch mutation {
 			case "principal":
 				grant.Principal = "other"

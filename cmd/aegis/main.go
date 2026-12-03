@@ -724,7 +724,7 @@ func daemonWithWorker(parent context.Context, cfg *config.Config, iso *isolation
 		return err
 	}
 	if cfg.Demo.Enabled {
-		if err := initializeSyntheticAuthority(credentials, ac, cfg.Demo.PersistCredentials); err != nil {
+		if err := initializeSyntheticAuthority(credentials, ac, cfg.Demo.PersistCredentials, pol.ActiveSnapshot().Version); err != nil {
 			return err
 		}
 	}

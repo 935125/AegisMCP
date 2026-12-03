@@ -24,7 +24,7 @@ func TestBrokerManagerRotationAndScope(t *testing.T) {
 	if v.ResolutionCount() != 0 {
 		t.Fatal("legacy resolver reached vault lookup")
 	}
-	grant := vault.Authority{Principal: "developer", ContextID: "fixture-context", WorkspaceID: "fixture-workspace", Tool: "aegis_publish_issue", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour)}
+	grant := vault.Authority{PolicyVersion: 1, Principal: "developer", ContextID: "fixture-context", WorkspaceID: "fixture-workspace", Tool: "aegis_publish_issue", Origin: "https://api.github.com", Resources: []string{"owner/repo"}, ExpiresAt: time.Now().Add(time.Hour)}
 	if err := v.SetAuthority("github", grant); err != nil {
 		t.Fatal(err)
 	}

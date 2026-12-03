@@ -14,7 +14,7 @@ func (s *Server) handleCredentialGrants(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, 405, "GET required")
 		return
 	}
-	if s.v == nil || s.audit == nil {
+	if s.v == nil || s.audit == nil || s.policyEng == nil {
 		s.writeError(w, 503, "grant dependencies unavailable")
 		return
 	}
@@ -29,6 +29,7 @@ func (s *Server) handleCredentialGrants(w http.ResponseWriter, r *http.Request) 
 		Active    bool `json:"active"`
 	}
 	records := make([]record, 0)
+	policyVersion := s.policyEng.ActiveSnapshot().Version
 	for _, m := range s.v.Inventory() {
 		if len(records) >= 100 {
 			break
@@ -45,6 +46,7 @@ func (s *Server) handleCredentialGrants(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		row := record{CredentialMetadata: m, Used: used, Active: m.AuthorityExpiresAt != nil && m.AuthorityExpiresAt.After(time.Now())}
+		row.Active = row.Active && m.GrantPolicyVersion > 0 && m.GrantPolicyVersion == policyVersion
 		if m.MaxUses > 0 {
 			remaining := max(0, m.MaxUses-used)
 			row.Remaining = &remaining

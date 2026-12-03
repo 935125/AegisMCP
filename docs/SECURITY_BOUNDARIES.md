@@ -32,4 +32,4 @@ Management/agent bearer tokens persist until explicitly rotated; they have no au
 
 ## V7.2 update
 
-V7.2 AgentVault: complete operation authority remains necessary for trusted retrieval; legacy retrieval APIs now refuse. Hidden-echo console input is implemented but actual interactive console verification remains manual. No separate reusable grant engine or same-user isolation is claimed. See [AGENTVAULT.md](AGENTVAULT.md).
+V7.2 AgentVault: complete operation authority remains necessary for trusted retrieval; legacy retrieval APIs now refuse. Hidden input was verified with the compiled CLI in a Windows PTY. Finite-use grants share existing durable reservations as the only counter; policy/capability binding, expiry, credential version and revocation are checked independently. Grant-only revocation preserves ciphertext and waits for admitted dispatch leases. No same-user isolation is claimed. See [AGENTVAULT.md](AGENTVAULT.md).

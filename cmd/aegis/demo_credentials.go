@@ -25,13 +25,13 @@ func initializeSyntheticCredential(v *vault.Vault) error {
 	return v.Set("mockapi-demo", "mockapi", syntheticCredentialScope, "mock-token-not-real-do-not-use")
 }
 
-func initializeSyntheticAuthority(v *vault.Vault, ac *identity.AuthorizationContext, persisted bool) error {
+func initializeSyntheticAuthority(v *vault.Vault, ac *identity.AuthorizationContext, persisted bool, policyVersion int) error {
 	for _, m := range v.Inventory() {
 		if m.Alias == "mockapi-demo" {
 			if m.Revoked || (persisted && m.Version > 1) {
 				return nil
 			}
-			return v.SetAuthority("mockapi-demo", vault.Authority{Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: ac.ExpiresAt})
+			return v.SetAuthority("mockapi-demo", vault.Authority{PolicyVersion: policyVersion, Principal: ac.Principal.ID, ContextID: ac.ID, WorkspaceID: ac.WorkspaceID, Tool: "aegis_publish_issue", Origin: "mock://mockapi", Resources: []string{"demo/repo", "demo/public-issues"}, ExpiresAt: ac.ExpiresAt})
 		}
 	}
 	return fmt.Errorf("synthetic credential unavailable")

@@ -78,7 +78,7 @@ func BenchmarkSyntheticCredentialResolutionScoped(b *testing.B) {
 		b.Fatal(err)
 	}
 	expires := time.Now().Add(time.Hour)
-	if err := credentials.SetAuthority("mock-component", vault.Authority{Principal: "fixture", ContextID: "context", WorkspaceID: "workspace", Tool: "tool", Origin: "mock://component", Resources: []string{"demo/repo"}, ExpiresAt: expires}); err != nil {
+	if err := credentials.SetAuthority("mock-component", vault.Authority{PolicyVersion: 1, Principal: "fixture", ContextID: "context", WorkspaceID: "workspace", Tool: "tool", Origin: "mock://component", Resources: []string{"demo/repo"}, ExpiresAt: expires}); err != nil {
 		b.Fatal(err)
 	}
 	meta, err := credentials.GetMetadata("mock-component")
